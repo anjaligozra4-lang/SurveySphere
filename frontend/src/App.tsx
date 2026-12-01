@@ -1,6 +1,11 @@
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
 import { DashboardShell } from '@/layouts/DashboardShell';
+import AdminAuditLogsPage from '@/pages/admin/AdminAuditLogsPage';
+import AdminOverviewPage from '@/pages/admin/AdminOverviewPage';
+import AdminSettingsPage from '@/pages/admin/AdminSettingsPage';
+import AdminTeamsPage from '@/pages/admin/AdminTeamsPage';
+import AdminUsersPage from '@/pages/admin/AdminUsersPage';
 import ForgotPasswordPage from '@/pages/ForgotPasswordPage';
 import LandingPage from '@/pages/LandingPage';
 import LoginPage from '@/pages/LoginPage';
@@ -31,17 +36,17 @@ export default function App() {
       <Route element={<ProtectedRoute allowedRoles={['admin']} />}>
         <Route path="/admin" element={<DashboardShell role="admin" />}>
           <Route index element={<Navigate to="overview" replace />} />
-          <Route path="overview" element={<SectionNotice title="Admin Overview" description="Organization-wide metrics and operational summary." />} />
+          <Route path="overview" element={<AdminOverviewPage />} />
           <Route path="surveys" element={<SectionNotice title="Survey Studio" description="Create, edit, import, and version dynamic surveys." />} />
           <Route path="responses" element={<SectionNotice title="Responses" description="Inspect and verify field submissions." />} />
-          <Route path="users" element={<SectionNotice title="User Management" description="Provision and govern organization accounts." />} />
-          <Route path="teams" element={<SectionNotice title="Teams" description="Manage regional teams and supervisor assignments." />} />
+          <Route path="users" element={<AdminUsersPage />} />
+          <Route path="teams" element={<AdminTeamsPage />} />
           <Route path="tasks" element={<SectionNotice title="Tasks" description="Dispatch and monitor survey collection tasks." />} />
           <Route path="tracking" element={<SectionNotice title="Live Tracking" description="Monitor active consent-based worker locations." />} />
           <Route path="analytics" element={<SectionNotice title="Analytics" description="Real-time survey completion and quality analytics." />} />
           <Route path="reports" element={<SectionNotice title="Reports" description="Export filtered CSV, Excel, and PDF reports." />} />
-          <Route path="audit-logs" element={<SectionNotice title="Audit Logs" description="Inspect security and administrative event trails." />} />
-          <Route path="settings" element={<ProfilePage />} />
+          <Route path="audit-logs" element={<AdminAuditLogsPage />} />
+          <Route path="settings" element={<AdminSettingsPage />} />
         </Route>
       </Route>
 
