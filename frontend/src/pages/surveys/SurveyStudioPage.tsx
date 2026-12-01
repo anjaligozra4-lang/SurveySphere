@@ -31,6 +31,7 @@ import { Link, useParams } from 'react-router-dom';
 import { apiFetch, ApiError } from '@/api/client';
 import { useAuth } from '@/context/AuthContext';
 import { BulkImportModal } from '@/features/surveys/BulkImportModal';
+import { SmartQuestionsPanel } from '@/features/surveys/SmartQuestionsPanel';
 import { SurveyPreviewPanel } from '@/features/surveys/SurveyPreviewPanel';
 import {
   QUESTION_TYPE_LABELS,
@@ -439,20 +440,15 @@ export default function SurveyStudioPage() {
       )}
 
       {showSmartAI && isEditable && (
-        <div className="rounded-2xl border-2 border-[#0B3048] bg-[#F2F0E9] p-5 text-sm">
-          <div className="flex items-center justify-between">
-            <span className="font-bold flex items-center gap-2">
-              <Sparkles className="h-4 w-4" /> AI Smart Questions Assistant
-            </span>
-            <button type="button" onClick={() => setShowSmartAI(false)} className="text-xs underline">
-              Close
-            </button>
-          </div>
-          <p className="mt-1 text-xs opacity-75">
-            Smart Questions activates in Phase 4 with configurable AI generation, improvement, and
-            EN/HI/PA translation.
-          </p>
-        </div>
+        <SmartQuestionsPanel
+          versionId={activeVersion.id}
+          existingQuestions={activeVersion.questions}
+          onClose={() => setShowSmartAI(false)}
+          onApprovedAdd={() => {
+            setFeedback('AI suggestion approved and added to draft.');
+            invalidate();
+          }}
+        />
       )}
 
       <div className="grid xl:grid-cols-12 gap-6">
