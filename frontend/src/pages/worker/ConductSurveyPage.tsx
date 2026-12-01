@@ -1,20 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { CheckCircle2, Loader2, MapPin, Save, Send, Upload } from 'lucide-react';
+import { CheckCircle2, Loader2, MapPin, Save, Send, Upload, WifiOff } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { apiFetch, ApiError } from '@/api/client';
+import { WorkerTrackingBanner } from '@/components/WorkerTrackingBanner';
+import { useOfflineSync } from '@/context/OfflineSyncContext';
 import type { SurveyQuestion, SurveyVersion } from '@/types/survey';
 import type { SurveyResponseItem, TaskSummary } from '@/types/task';
+import {
+  cacheTaskForm,
+  deleteLocalDraft,
+  enqueueOfflineSubmission,
+  getCachedTaskForm,
+  getLocalDraft,
+  saveLocalDraft,
+} from '@/utils/offlineStore';
 import { isQuestionVisible } from '@/utils/surveyConditions';
 
 export default function ConductSurveyPage() {
   const { taskId } = useParams<{ taskId: string }>();
   const navigate = useNavigate();
+  const { isOnline, refreshQueueCounts } = useOfflineSync();
 
   const [selectedTaskId, setSelectedTaskId] = useState(taskId ?? '');
   const [answers, setAnswers] = useState<Record<string, unknown>>({});
   const [responseId, setResponseId] = useState<string | null>(null);
-  const [idempotencyKey] = useState(() => crypto.randomUUID());
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => crypto.randomUUID());
   const startedAtRef = useRef<string>(new Date().toISOString());
   const [gps, setGps] = useState<{ lat: number; lng: number; acc: number } | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -24,6 +35,7 @@ export default function ConductSurveyPage() {
   const { data: myTasks = [] } = useQuery({
     queryKey: ['worker-tasks'],
     queryFn: () => apiFetch<TaskSummary[]>('/tasks'),
+    enabled: isOnline,
   });
 
   useEffect(() => {
@@ -38,8 +50,36 @@ export default function ConductSurveyPage() {
   const { data: formVersion, isLoading } = useQuery({
     queryKey: ['task-form', selectedTaskId],
     enabled: Boolean(selectedTaskId),
-    queryFn: () => apiFetch<SurveyVersion>(`/tasks/${selectedTaskId}/form`),
+    queryFn: async () => {
+      if (navigator.onLine) {
+        const version = await apiFetch<SurveyVersion>(`/tasks/${selectedTaskId}/form`);
+        await cacheTaskForm(selectedTaskId, version);
+        return version;
+      }
+      const cached = await getCachedTaskForm(selectedTaskId);
+      if (!cached) throw new Error('Survey form is not cached for offline use yet.');
+      return cached;
+    },
   });
+
+  useEffect(() => {
+    if (!selectedTaskId) return;
+    void (async () => {
+      const local = await getLocalDraft(selectedTaskId);
+      if (local) {
+        setAnswers(local.answers);
+        setIdempotencyKey(local.idempotencyKey);
+        startedAtRef.current = local.startedAt;
+        if (local.gpsLatitude !== null && local.gpsLongitude !== null) {
+          setGps({
+            lat: local.gpsLatitude,
+            lng: local.gpsLongitude,
+            acc: local.gpsAccuracyMeters ?? 0,
+          });
+        }
+      }
+    })();
+  }, [selectedTaskId]);
 
   const captureGPS = () => {
     if (!navigator.geolocation) {
@@ -69,12 +109,32 @@ export default function ConductSurveyPage() {
       if (Array.isArray(val) || (typeof val === 'object' && val !== null)) {
         return { question_id: q.id, answer_json: val };
       }
-      return { question_id: q.id, answer_text: val !== undefined && val !== null ? String(val) : null };
+      return {
+        question_id: q.id,
+        answer_text: val !== undefined && val !== null ? String(val) : null,
+      };
     });
 
   const saveDraft = async (): Promise<SurveyResponseItem | null> => {
     if (!formVersion || !selectedTaskId) return null;
     setErrorMsg(null);
+    await saveLocalDraft({
+      taskId: selectedTaskId,
+      idempotencyKey,
+      surveyVersionId: formVersion.id,
+      startedAt: startedAtRef.current,
+      answers,
+      gpsLatitude: gps?.lat ?? null,
+      gpsLongitude: gps?.lng ?? null,
+      gpsAccuracyMeters: gps?.acc ?? null,
+      updatedAt: new Date().toISOString(),
+    });
+
+    if (!navigator.onLine) {
+      setStatusMsg('Draft saved locally on device (offline mode).');
+      return null;
+    }
+
     const saved = await apiFetch<SurveyResponseItem>('/responses/draft', {
       method: 'POST',
       body: JSON.stringify({
@@ -93,6 +153,10 @@ export default function ConductSurveyPage() {
   };
 
   const handleFileUpload = async (questionId: string, file: File) => {
+    if (!navigator.onLine) {
+      setErrorMsg('File uploads require connectivity before submitting.');
+      return;
+    }
     try {
       const draft = responseId ? { id: responseId } : await saveDraft();
       if (!draft) return;
@@ -115,20 +179,47 @@ export default function ConductSurveyPage() {
     if (!formVersion || !selectedTaskId) return;
     setSubmitting(true);
     setErrorMsg(null);
+    const submittedAt = new Date().toISOString();
+    const durationSeconds = Math.max(
+      0,
+      Math.round((Date.parse(submittedAt) - Date.parse(startedAtRef.current)) / 1000)
+    );
+
     try {
+      if (!navigator.onLine) {
+        await enqueueOfflineSubmission({
+          idempotencyKey,
+          taskId: selectedTaskId,
+          surveyVersionId: formVersion.id,
+          startedAt: startedAtRef.current,
+          submittedAt,
+          durationSeconds,
+          gpsLatitude: gps?.lat ?? null,
+          gpsLongitude: gps?.lng ?? null,
+          gpsAccuracyMeters: gps?.acc ?? null,
+          answers: buildAnswerPayload(formVersion.questions),
+          status: 'pending',
+        });
+        await refreshQueueCounts();
+        setStatusMsg('Offline response queued and will sync automatically when online.');
+        return;
+      }
+
       const draft = await saveDraft();
       if (!draft) return;
       await apiFetch(`/responses/${draft.id}/submit`, {
         method: 'POST',
         body: JSON.stringify({
           started_at: startedAtRef.current,
-          submitted_at: new Date().toISOString(),
+          submitted_at: submittedAt,
+          duration_seconds: durationSeconds,
           gps_latitude: gps?.lat ?? null,
           gps_longitude: gps?.lng ?? null,
           gps_accuracy_meters: gps?.acc ?? null,
           answers: buildAnswerPayload(formVersion.questions),
         }),
       });
+      await deleteLocalDraft(selectedTaskId);
       navigate('/worker/submissions');
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : 'Submission failed');
@@ -143,23 +234,34 @@ export default function ConductSurveyPage() {
 
   return (
     <div className="max-w-2xl mx-auto space-y-5">
+      <WorkerTrackingBanner taskId={selectedTaskId || undefined} />
+
+      {!isOnline && (
+        <div className="rounded-xl bg-[#0B3048] text-[#B9F12F] px-4 py-2.5 text-xs font-bold flex items-center gap-2">
+          <WifiOff className="h-4 w-4" />
+          Offline Mode: Cached forms can be completed and queued safely for automatic sync.
+        </div>
+      )}
+
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold">Conduct Survey</h1>
           <p className="text-xs opacity-75">Complete all required fields and submit securely.</p>
         </div>
-        <select
-          value={selectedTaskId}
-          onChange={(e) => setSelectedTaskId(e.target.value)}
-          className="rounded-lg border border-[#0B3048]/20 bg-white px-3 py-2 text-xs font-semibold text-[#0B3048]"
-        >
-          <option value="">Choose task...</option>
-          {myTasks.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.title} ({t.status})
-            </option>
-          ))}
-        </select>
+        {myTasks.length > 0 && (
+          <select
+            value={selectedTaskId}
+            onChange={(e) => setSelectedTaskId(e.target.value)}
+            className="rounded-lg border border-[#0B3048]/20 bg-white px-3 py-2 text-xs font-semibold text-[#0B3048]"
+          >
+            <option value="">Choose task...</option>
+            {myTasks.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.title} ({t.status})
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
       {statusMsg && (
@@ -375,7 +477,7 @@ export default function ConductSurveyPage() {
               className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-[#B9F12F] text-[#0B3048] py-3 text-sm font-bold"
             >
               {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              Submit Response
+              {isOnline ? 'Submit Response' : 'Queue Offline Submission'}
             </button>
           </div>
         </form>

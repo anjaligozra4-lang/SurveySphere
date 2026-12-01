@@ -8,6 +8,8 @@ from app.core.permissions import get_current_user, require_field_worker
 from app.models.user import User
 from app.schemas.responses import (
     AttachmentOut,
+    OfflineSyncBatchRequest,
+    OfflineSyncBatchResponse,
     ResponseDraftRequest,
     ResponseSubmitPayload,
     SurveyResponseOut,
@@ -59,6 +61,18 @@ async def submit_response(
         payload=payload,
         worker=worker,
         ip_address=_client_ip(request),
+    )
+
+
+@router.post("/sync-batch", response_model=OfflineSyncBatchResponse)
+async def sync_offline_batch(
+    payload: OfflineSyncBatchRequest,
+    request: Request,
+    worker: User = Depends(require_field_worker),
+    db: AsyncSession = Depends(get_db),
+) -> OfflineSyncBatchResponse:
+    return await response_service.sync_offline_batch(
+        db, payload=payload, worker=worker, ip_address=_client_ip(request)
     )
 
 

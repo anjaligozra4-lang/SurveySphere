@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { apiFetch, clearTokens, getAccessToken, saveTokens } from '@/api/client';
 import type { TokenPairResponse, UserRole, UserSummary } from '@/types/auth';
+import { clearOfflineCache } from '@/utils/offlineStore';
 
 interface AuthContextValue {
   user: UserSummary | null;
@@ -63,6 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // always clear local tokens on logout
     } finally {
       clearTokens();
+      await clearOfflineCache();
       setUser(null);
     }
   }, []);
