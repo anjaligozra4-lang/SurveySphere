@@ -1,10 +1,20 @@
 import { useQuery } from '@tanstack/react-query';
-import { CheckCircle2, ClipboardCheck, Clock, ListChecks } from 'lucide-react';
+import { CheckCircle2, ClipboardCheck, Clock, ListChecks, RefreshCw, Wifi, WifiOff } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { apiFetch } from '@/api/client';
+import { WorkerTrackingBanner } from '@/components/WorkerTrackingBanner';
+import { useOfflineSync } from '@/context/OfflineSyncContext';
 import type { SurveyResponseItem, TaskSummary } from '@/types/task';
 
 export default function WorkerOverviewPage() {
+  const {
+    isOnline,
+    pendingCount: pendingSyncCount,
+    conflictCount,
+    lastSyncedAt,
+    syncing,
+    syncNow,
+  } = useOfflineSync();
   const { data: tasks = [] } = useQuery({
     queryKey: ['worker-tasks'],
     queryFn: () => apiFetch<TaskSummary[]>('/tasks'),
@@ -45,6 +55,28 @@ export default function WorkerOverviewPage() {
             <p className="mt-2 text-2xl font-bold">{val}</p>
           </div>
         ))}
+      </div>
+
+      <WorkerTrackingBanner />
+
+      <div className="rounded-2xl border border-[#0B3048]/15 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2">
+          {isOnline ? <Wifi className="h-4 w-4" /> : <WifiOff className="h-4 w-4" />}
+          <span>
+            <strong>{isOnline ? 'Online' : 'Offline Mode'}</strong> · Pending sync:{' '}
+            {pendingSyncCount} · Conflicts: {conflictCount}
+            {lastSyncedAt ? ` · Last synced: ${new Date(lastSyncedAt).toLocaleString()}` : ''}
+          </span>
+        </div>
+        <button
+          type="button"
+          disabled={!isOnline || syncing}
+          onClick={() => void syncNow()}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3048] text-[#B9F12F] px-3 py-1.5 font-bold disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+          Sync Now
+        </button>
       </div>
 
       <div className="rounded-2xl border border-[#0B3048]/15 p-5 flex items-center justify-between gap-4">

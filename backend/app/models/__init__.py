@@ -16,11 +16,14 @@ from app.models.survey import (
 )
 from app.models.task import Task, TaskHistory
 from app.models.team import Team, TeamMember
+from app.models.tracking import GeofenceEvent, LocationUpdate, TrackingSession
 from app.models.user import User
 
 __all__ = [
     "Attachment",
     "AuditLog",
+    "GeofenceEvent",
+    "LocationUpdate",
     "PasswordResetToken",
     "Permission",
     "Question",
@@ -43,6 +46,7 @@ __all__ = [
     "TaskHistory",
     "Team",
     "TeamMember",
+    "TrackingSession",
     "User",
     "UserSession",
 ]

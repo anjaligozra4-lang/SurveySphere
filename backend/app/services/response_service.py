@@ -16,6 +16,9 @@ from app.models.user import User
 from app.schemas.responses import (
     AnswerInput,
     AttachmentOut,
+    OfflineSyncBatchRequest,
+    OfflineSyncBatchResponse,
+    OfflineSyncItemResult,
     ResponseAnswerOut,
     ResponseDraftRequest,
     ResponseSubmitPayload,
@@ -358,3 +361,110 @@ async def upload_response_attachment(
         file_size_bytes=att.file_size_bytes,
         created_at=att.created_at,
     )
+
+
+async def sync_offline_batch(
+    db: AsyncSession,
+    *,
+    payload: OfflineSyncBatchRequest,
+    worker: User,
+    ip_address: str | None,
+) -> OfflineSyncBatchResponse:
+    results: list[OfflineSyncItemResult] = []
+    now = datetime.now(timezone.utc)
+
+    for item in payload.items:
+        existing = await db.scalar(
+            select(SurveyResponse).where(SurveyResponse.idempotency_key == item.idempotency_key)
+        )
+        if existing is not None:
+            results.append(
+                OfflineSyncItemResult(
+                    idempotency_key=item.idempotency_key,
+                    status="already_synced",
+                    response_id=existing.id,
+                    detail="Idempotent duplicate skipped",
+                )
+            )
+            continue
+
+        task = await db.scalar(select(Task).where(Task.id == item.task_id))
+        if task is None or task.assigned_to_id != worker.id:
+            results.append(
+                OfflineSyncItemResult(
+                    idempotency_key=item.idempotency_key,
+                    status="conflict",
+                    detail="Task is missing or no longer assigned to your account",
+                )
+            )
+            continue
+
+        if task.status == "cancelled":
+            results.append(
+                OfflineSyncItemResult(
+                    idempotency_key=item.idempotency_key,
+                    status="conflict",
+                    detail="Task was cancelled before synchronization",
+                )
+            )
+            continue
+
+        if task.survey_version_id != item.survey_version_id:
+            results.append(
+                OfflineSyncItemResult(
+                    idempotency_key=item.idempotency_key,
+                    status="conflict",
+                    detail="Survey version changed since offline cache was downloaded",
+                )
+            )
+            continue
+
+        resp = SurveyResponse(
+            idempotency_key=item.idempotency_key,
+            task_id=task.id,
+            survey_version_id=item.survey_version_id,
+            worker_id=worker.id,
+            status="submitted",
+            started_at=item.started_at,
+            submitted_at=item.submitted_at or now,
+            duration_seconds=item.duration_seconds,
+            gps_latitude=item.gps_latitude,
+            gps_longitude=item.gps_longitude,
+            gps_accuracy_meters=item.gps_accuracy_meters,
+            is_offline_sync=True,
+        )
+        db.add(resp)
+        await db.flush()
+        await _upsert_answers(db, resp, item.answers)
+
+        if task.status in {"assigned", "accepted", "in_progress", "rejected"}:
+            prev = task.status
+            task.status = "submitted"
+            db.add(
+                TaskHistory(
+                    task_id=task.id,
+                    changed_by_id=worker.id,
+                    from_status=prev,
+                    to_status="submitted",
+                    note="Offline response synchronized",
+                )
+            )
+
+        await record_audit_log(
+            db,
+            actor_id=worker.id,
+            action="responses.offline_synced",
+            resource_type="survey_response",
+            resource_id=str(resp.id),
+            ip_address=ip_address,
+        )
+        results.append(
+            OfflineSyncItemResult(
+                idempotency_key=item.idempotency_key,
+                status="synced",
+                response_id=resp.id,
+            )
+        )
+
+    await db.commit()
+    return OfflineSyncBatchResponse(results=results)

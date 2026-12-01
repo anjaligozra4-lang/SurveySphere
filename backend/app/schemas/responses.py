@@ -73,3 +73,31 @@ class SurveyResponseOut(BaseModel):
     attachments: list[AttachmentOut]
     created_at: datetime
     updated_at: datetime
+
+
+class OfflineSyncItem(BaseModel):
+    idempotency_key: uuid.UUID
+    task_id: uuid.UUID
+    survey_version_id: uuid.UUID
+    started_at: datetime | None = None
+    submitted_at: datetime | None = None
+    duration_seconds: int | None = Field(default=None, ge=0)
+    gps_latitude: float | None = Field(default=None, ge=-90, le=90)
+    gps_longitude: float | None = Field(default=None, ge=-180, le=180)
+    gps_accuracy_meters: float | None = None
+    answers: list[AnswerInput] = Field(default_factory=list)
+
+
+class OfflineSyncBatchRequest(BaseModel):
+    items: list[OfflineSyncItem] = Field(min_length=1, max_length=100)
+
+
+class OfflineSyncItemResult(BaseModel):
+    idempotency_key: uuid.UUID
+    status: str  # synced | already_synced | conflict | error
+    response_id: uuid.UUID | None = None
+    detail: str | None = None
+
+
+class OfflineSyncBatchResponse(BaseModel):
+    results: list[OfflineSyncItemResult]

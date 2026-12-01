@@ -16,6 +16,7 @@ import SupervisorTeamPage from '@/pages/supervisor/SupervisorTeamPage';
 import SurveyStudioPage from '@/pages/surveys/SurveyStudioPage';
 import SurveysListPage from '@/pages/surveys/SurveysListPage';
 import TasksManagementPage from '@/pages/tasks/TasksManagementPage';
+import LiveTrackingPage from '@/pages/tracking/LiveTrackingPage';
 import ConductSurveyPage from '@/pages/worker/ConductSurveyPage';
 import WorkerDraftsPage from '@/pages/worker/WorkerDraftsPage';
 import WorkerOverviewPage from '@/pages/worker/WorkerOverviewPage';
@@ -53,7 +54,7 @@ export default function App() {
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="teams" element={<AdminTeamsPage />} />
           <Route path="tasks" element={<TasksManagementPage />} />
-          <Route path="tracking" element={<SectionNotice title="Live Tracking" description="Monitor active consent-based worker locations." />} />
+          <Route path="tracking" element={<LiveTrackingPage />} />
           <Route path="analytics" element={<SectionNotice title="Analytics" description="Real-time survey completion and quality analytics." />} />
           <Route path="reports" element={<SectionNotice title="Reports" description="Export filtered CSV, Excel, and PDF reports." />} />
           <Route path="audit-logs" element={<AdminAuditLogsPage />} />
@@ -70,7 +71,7 @@ export default function App() {
           <Route path="surveys/:surveyId/studio" element={<SurveyStudioPage />} />
           <Route path="team" element={<SupervisorTeamPage />} />
           <Route path="tasks" element={<TasksManagementPage />} />
-          <Route path="tracking" element={<SectionNotice title="Live Tracking" description="Monitor active tracking sessions in your team." />} />
+          <Route path="tracking" element={<LiveTrackingPage />} />
           <Route path="reviews" element={<SectionNotice title="Response Review" description="Approve, reject, or request corrections." />} />
           <Route path="reports" element={<SectionNotice title="Team Reports" description="Generate and export team-level reports." />} />
           <Route path="settings" element={<ProfilePage />} />
