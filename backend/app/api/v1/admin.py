@@ -6,6 +6,7 @@ from app.core.database import get_db
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR, require_admin
 from app.models.audit import AuditLog, SystemSetting
 from app.models.rbac import Role
+from app.models.survey import Survey
 from app.models.team import Team
 from app.models.user import User
 from app.schemas.admin import (
@@ -107,6 +108,19 @@ async def get_admin_overview(
     active_teams_count = int(
         (await db.scalar(select(func.count(Team.id)).where(Team.is_active.is_(True)))) or 0
     )
+    total_surveys = int(
+        (await db.scalar(select(func.count(Survey.id)).where(Survey.deleted_at.is_(None)))) or 0
+    )
+    active_surveys = int(
+        (
+            await db.scalar(
+                select(func.count(Survey.id)).where(
+                    Survey.deleted_at.is_(None), Survey.status == "published"
+                )
+            )
+        )
+        or 0
+    )
     recent_audit, _ = await _fetch_audit_entries(db, limit=10, offset=0)
 
     return AdminOverviewResponse(
@@ -116,8 +130,8 @@ async def get_admin_overview(
         supervisors_count=role_counts[ROLE_SUPERVISOR],
         field_workers_count=role_counts[ROLE_FIELD_WORKER],
         active_teams_count=active_teams_count,
-        total_surveys=0,
-        active_surveys=0,
+        total_surveys=total_surveys,
+        active_surveys=active_surveys,
         total_tasks=0,
         overdue_tasks=0,
         total_responses=0,

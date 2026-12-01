@@ -11,6 +11,8 @@ import LandingPage from '@/pages/LandingPage';
 import LoginPage from '@/pages/LoginPage';
 import ProfilePage from '@/pages/ProfilePage';
 import ResetPasswordPage from '@/pages/ResetPasswordPage';
+import SurveyStudioPage from '@/pages/surveys/SurveyStudioPage';
+import SurveysListPage from '@/pages/surveys/SurveysListPage';
 
 function SectionNotice({ title, description }: { title: string; description: string }) {
   return (
@@ -37,7 +39,8 @@ export default function App() {
         <Route path="/admin" element={<DashboardShell role="admin" />}>
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" element={<AdminOverviewPage />} />
-          <Route path="surveys" element={<SectionNotice title="Survey Studio" description="Create, edit, import, and version dynamic surveys." />} />
+          <Route path="surveys" element={<SurveysListPage />} />
+          <Route path="surveys/:surveyId/studio" element={<SurveyStudioPage />} />
           <Route path="responses" element={<SectionNotice title="Responses" description="Inspect and verify field submissions." />} />
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="teams" element={<AdminTeamsPage />} />
@@ -55,7 +58,8 @@ export default function App() {
         <Route path="/supervisor" element={<DashboardShell role="supervisor" />}>
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" element={<SectionNotice title="Supervisor Overview" description="Team workload, deadlines, and quality alerts." />} />
-          <Route path="surveys" element={<SectionNotice title="Assigned Surveys" description="View surveys allocated to your supervision." />} />
+          <Route path="surveys" element={<SurveysListPage />} />
+          <Route path="surveys/:surveyId/studio" element={<SurveyStudioPage />} />
           <Route path="team" element={<SectionNotice title="My Team" description="Coordinate assigned field workers and capacity." />} />
           <Route path="tasks" element={<SectionNotice title="Tasks" description="Assign and rebalance team survey tasks." />} />
           <Route path="tracking" element={<SectionNotice title="Live Tracking" description="Monitor active tracking sessions in your team." />} />
