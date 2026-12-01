@@ -11,8 +11,16 @@ import LandingPage from '@/pages/LandingPage';
 import LoginPage from '@/pages/LoginPage';
 import ProfilePage from '@/pages/ProfilePage';
 import ResetPasswordPage from '@/pages/ResetPasswordPage';
+import SupervisorOverviewPage from '@/pages/supervisor/SupervisorOverviewPage';
+import SupervisorTeamPage from '@/pages/supervisor/SupervisorTeamPage';
 import SurveyStudioPage from '@/pages/surveys/SurveyStudioPage';
 import SurveysListPage from '@/pages/surveys/SurveysListPage';
+import TasksManagementPage from '@/pages/tasks/TasksManagementPage';
+import ConductSurveyPage from '@/pages/worker/ConductSurveyPage';
+import WorkerDraftsPage from '@/pages/worker/WorkerDraftsPage';
+import WorkerOverviewPage from '@/pages/worker/WorkerOverviewPage';
+import WorkerSubmissionsPage from '@/pages/worker/WorkerSubmissionsPage';
+import WorkerTasksPage from '@/pages/worker/WorkerTasksPage';
 
 function SectionNotice({ title, description }: { title: string; description: string }) {
   return (
@@ -44,7 +52,7 @@ export default function App() {
           <Route path="responses" element={<SectionNotice title="Responses" description="Inspect and verify field submissions." />} />
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="teams" element={<AdminTeamsPage />} />
-          <Route path="tasks" element={<SectionNotice title="Tasks" description="Dispatch and monitor survey collection tasks." />} />
+          <Route path="tasks" element={<TasksManagementPage />} />
           <Route path="tracking" element={<SectionNotice title="Live Tracking" description="Monitor active consent-based worker locations." />} />
           <Route path="analytics" element={<SectionNotice title="Analytics" description="Real-time survey completion and quality analytics." />} />
           <Route path="reports" element={<SectionNotice title="Reports" description="Export filtered CSV, Excel, and PDF reports." />} />
@@ -57,11 +65,11 @@ export default function App() {
       <Route element={<ProtectedRoute allowedRoles={['supervisor']} />}>
         <Route path="/supervisor" element={<DashboardShell role="supervisor" />}>
           <Route index element={<Navigate to="overview" replace />} />
-          <Route path="overview" element={<SectionNotice title="Supervisor Overview" description="Team workload, deadlines, and quality alerts." />} />
+          <Route path="overview" element={<SupervisorOverviewPage />} />
           <Route path="surveys" element={<SurveysListPage />} />
           <Route path="surveys/:surveyId/studio" element={<SurveyStudioPage />} />
-          <Route path="team" element={<SectionNotice title="My Team" description="Coordinate assigned field workers and capacity." />} />
-          <Route path="tasks" element={<SectionNotice title="Tasks" description="Assign and rebalance team survey tasks." />} />
+          <Route path="team" element={<SupervisorTeamPage />} />
+          <Route path="tasks" element={<TasksManagementPage />} />
           <Route path="tracking" element={<SectionNotice title="Live Tracking" description="Monitor active tracking sessions in your team." />} />
           <Route path="reviews" element={<SectionNotice title="Response Review" description="Approve, reject, or request corrections." />} />
           <Route path="reports" element={<SectionNotice title="Team Reports" description="Generate and export team-level reports." />} />
@@ -73,11 +81,12 @@ export default function App() {
       <Route element={<ProtectedRoute allowedRoles={['field_worker']} />}>
         <Route path="/worker" element={<DashboardShell role="field_worker" />}>
           <Route index element={<Navigate to="overview" replace />} />
-          <Route path="overview" element={<SectionNotice title="Field Worker Overview" description="Today's tasks, sync status, and personal stats." />} />
-          <Route path="tasks" element={<SectionNotice title="My Tasks" description="Accept, start, and complete assigned survey tasks." />} />
-          <Route path="conduct" element={<SectionNotice title="Conduct Survey" description="Collect survey responses online or offline." />} />
-          <Route path="drafts" element={<SectionNotice title="Draft Responses" description="Resume saved survey drafts and sync queue." />} />
-          <Route path="submissions" element={<SectionNotice title="Submission History" description="Track submitted responses and correction requests." />} />
+          <Route path="overview" element={<WorkerOverviewPage />} />
+          <Route path="tasks" element={<WorkerTasksPage />} />
+          <Route path="tasks/:taskId/conduct" element={<ConductSurveyPage />} />
+          <Route path="conduct" element={<ConductSurveyPage />} />
+          <Route path="drafts" element={<WorkerDraftsPage />} />
+          <Route path="submissions" element={<WorkerSubmissionsPage />} />
           <Route path="notifications" element={<SectionNotice title="Notifications" description="Task alerts, review updates, and messages." />} />
           <Route path="profile" element={<ProfilePage />} />
         </Route>

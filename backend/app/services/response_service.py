@@ -1,0 +1,360 @@
+from datetime import datetime, timezone
+from pathlib import Path
+import uuid
+
+from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR
+from app.models.response import Attachment, ResponseAnswer, SurveyResponse
+from app.models.survey import Question, SurveyAssignment, SurveyVersion
+from app.models.task import Task, TaskHistory
+from app.models.team import Team
+from app.models.user import User
+from app.schemas.responses import (
+    AnswerInput,
+    AttachmentOut,
+    ResponseAnswerOut,
+    ResponseDraftRequest,
+    ResponseSubmitPayload,
+    SurveyResponseOut,
+)
+from app.services.audit_service import record_audit_log
+
+settings = get_settings()
+
+ALLOWED_UPLOAD_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".csv",
+    ".xlsx",
+}
+
+
+def serialize_response(resp: SurveyResponse) -> SurveyResponseOut:
+    return SurveyResponseOut(
+        id=resp.id,
+        idempotency_key=resp.idempotency_key,
+        task_id=resp.task_id,
+        task_title=resp.task.title if resp.task else None,
+        survey_version_id=resp.survey_version_id,
+        worker_id=resp.worker_id,
+        worker_name=resp.worker.full_name if resp.worker else None,
+        status=resp.status,
+        started_at=resp.started_at,
+        submitted_at=resp.submitted_at,
+        duration_seconds=resp.duration_seconds,
+        gps_latitude=resp.gps_latitude,
+        gps_longitude=resp.gps_longitude,
+        gps_accuracy_meters=resp.gps_accuracy_meters,
+        is_offline_sync=resp.is_offline_sync,
+        quality_score=resp.quality_score,
+        risk_level=resp.risk_level,
+        answers=[
+            ResponseAnswerOut(
+                id=a.id,
+                question_id=a.question_id,
+                answer_text=a.answer_text,
+                answer_numeric=a.answer_numeric,
+                answer_json=a.answer_json,
+            )
+            for a in resp.answers
+        ],
+        attachments=[
+            AttachmentOut(
+                id=att.id,
+                question_id=att.question_id,
+                file_name=att.file_name,
+                mime_type=att.mime_type,
+                file_size_bytes=att.file_size_bytes,
+                created_at=att.created_at,
+            )
+            for att in resp.attachments
+        ],
+        created_at=resp.created_at,
+        updated_at=resp.updated_at,
+    )
+
+
+async def _upsert_answers(
+    db: AsyncSession, response: SurveyResponse, answers: list[AnswerInput]
+) -> None:
+    existing_map = {a.question_id: a for a in response.answers}
+    for item in answers:
+        if item.question_id in existing_map:
+            row = existing_map[item.question_id]
+            row.answer_text = item.answer_text
+            row.answer_numeric = item.answer_numeric
+            row.answer_json = item.answer_json
+        else:
+            db.add(
+                ResponseAnswer(
+                    response_id=response.id,
+                    question_id=item.question_id,
+                    answer_text=item.answer_text,
+                    answer_numeric=item.answer_numeric,
+                    answer_json=item.answer_json,
+                )
+            )
+
+
+async def _validate_required_answers(
+    db: AsyncSession, survey_version_id: uuid.UUID, answers: list[AnswerInput]
+) -> None:
+    questions = list(
+        (await db.scalars(select(Question).where(Question.version_id == survey_version_id))).all()
+    )
+    provided = {
+        a.question_id: a
+        for a in answers
+        if a.answer_text not in (None, "") or a.answer_numeric is not None or a.answer_json is not None
+    }
+    missing = [q.text for q in questions if q.is_required and q.id not in provided and not q.conditions]
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Required question(s) missing answers: {', '.join(missing[:3])}",
+        )
+
+
+async def save_response_draft(
+    db: AsyncSession,
+    *,
+    payload: ResponseDraftRequest,
+    worker: User,
+) -> SurveyResponseOut:
+    existing_by_key = await db.scalar(
+        select(SurveyResponse).where(SurveyResponse.idempotency_key == payload.idempotency_key)
+    )
+    if existing_by_key is not None:
+        if existing_by_key.worker_id != worker.id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Response access denied")
+        if existing_by_key.status in {"submitted", "approved", "under_review"}:
+            return serialize_response(existing_by_key)
+        existing_by_key.gps_latitude = payload.gps_latitude
+        existing_by_key.gps_longitude = payload.gps_longitude
+        existing_by_key.gps_accuracy_meters = payload.gps_accuracy_meters
+        await _upsert_answers(db, existing_by_key, payload.answers)
+        await db.commit()
+        await db.refresh(existing_by_key)
+        return serialize_response(existing_by_key)
+
+    task = await db.scalar(select(Task).where(Task.id == payload.task_id))
+    if task is None or task.assigned_to_id != worker.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Task is not assigned to your account",
+        )
+
+    resp = SurveyResponse(
+        idempotency_key=payload.idempotency_key,
+        task_id=task.id,
+        survey_version_id=task.survey_version_id,
+        worker_id=worker.id,
+        status="draft",
+        started_at=payload.started_at or datetime.now(timezone.utc),
+        gps_latitude=payload.gps_latitude,
+        gps_longitude=payload.gps_longitude,
+        gps_accuracy_meters=payload.gps_accuracy_meters,
+        is_offline_sync=payload.is_offline_sync,
+    )
+    db.add(resp)
+    await db.flush()
+    await _upsert_answers(db, resp, payload.answers)
+    await db.commit()
+    await db.refresh(resp)
+    return serialize_response(resp)
+
+
+async def submit_response(
+    db: AsyncSession,
+    *,
+    response_id: uuid.UUID,
+    payload: ResponseSubmitPayload,
+    worker: User,
+    ip_address: str | None,
+) -> SurveyResponseOut:
+    resp = await db.scalar(select(SurveyResponse).where(SurveyResponse.id == response_id))
+    if resp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
+    if resp.worker_id != worker.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Response access denied")
+    if resp.status == "submitted":
+        return serialize_response(resp)
+
+    await _upsert_answers(db, resp, payload.answers)
+    await db.flush()
+    await db.refresh(resp)
+
+    combined_answers = [
+        AnswerInput(
+            question_id=a.question_id,
+            answer_text=a.answer_text,
+            answer_numeric=a.answer_numeric,
+            answer_json=a.answer_json,
+        )
+        for a in resp.answers
+    ]
+    await _validate_required_answers(db, resp.survey_version_id, combined_answers)
+
+    now = datetime.now(timezone.utc)
+    resp.status = "submitted"
+    resp.submitted_at = payload.submitted_at or now
+    if payload.duration_seconds is not None:
+        resp.duration_seconds = payload.duration_seconds
+    elif resp.started_at:
+        resp.duration_seconds = max(0, int((resp.submitted_at - resp.started_at).total_seconds()))
+
+    if payload.gps_latitude is not None:
+        resp.gps_latitude = payload.gps_latitude
+    if payload.gps_longitude is not None:
+        resp.gps_longitude = payload.gps_longitude
+    if payload.gps_accuracy_meters is not None:
+        resp.gps_accuracy_meters = payload.gps_accuracy_meters
+    resp.is_offline_sync = payload.is_offline_sync
+
+    # Transition task to submitted if active
+    task = await db.scalar(select(Task).where(Task.id == resp.task_id))
+    if task and task.status in {"assigned", "accepted", "in_progress", "rejected"}:
+        prev = task.status
+        task.status = "submitted"
+        db.add(
+            TaskHistory(
+                task_id=task.id,
+                changed_by_id=worker.id,
+                from_status=prev,
+                to_status="submitted",
+                note="Survey response submitted",
+            )
+        )
+
+    await record_audit_log(
+        db,
+        actor_id=worker.id,
+        action="responses.submitted",
+        resource_type="survey_response",
+        resource_id=str(resp.id),
+        ip_address=ip_address,
+    )
+    await db.commit()
+    await db.refresh(resp)
+    return serialize_response(resp)
+
+
+async def list_responses(
+    db: AsyncSession,
+    *,
+    actor: User,
+    status_filter: str | None = None,
+    task_id: uuid.UUID | None = None,
+) -> list[SurveyResponseOut]:
+    stmt = select(SurveyResponse).order_by(SurveyResponse.created_at.desc())
+    if status_filter:
+        stmt = stmt.where(SurveyResponse.status == status_filter)
+    if task_id:
+        stmt = stmt.where(SurveyResponse.task_id == task_id)
+
+    role = actor.role.name if actor.role else ""
+    if role == ROLE_FIELD_WORKER:
+        stmt = stmt.where(SurveyResponse.worker_id == actor.id)
+    elif role == ROLE_SUPERVISOR:
+        team_ids = list(
+            (await db.scalars(select(Team.id).where(Team.supervisor_id == actor.id))).all()
+        )
+        survey_ids = list(
+            (
+                await db.scalars(
+                    select(SurveyAssignment.survey_id).where(
+                        SurveyAssignment.supervisor_id == actor.id
+                    )
+                )
+            ).all()
+        )
+        from sqlalchemy import or_
+
+        task_stmt = select(Task.id)
+        filters = [Task.assigned_by_id == actor.id]
+        if team_ids:
+            filters.append(Task.team_id.in_(team_ids))
+        if survey_ids:
+            filters.append(Task.survey_id.in_(survey_ids))
+        task_ids = list((await db.scalars(task_stmt.where(or_(*filters)))).all())
+        if not task_ids:
+            return []
+        stmt = stmt.where(SurveyResponse.task_id.in_(task_ids))
+
+    rows = list((await db.scalars(stmt)).all())
+    return [serialize_response(r) for r in rows]
+
+
+async def get_response_detail(
+    db: AsyncSession, *, response_id: uuid.UUID, actor: User
+) -> SurveyResponseOut:
+    resp = await db.scalar(select(SurveyResponse).where(SurveyResponse.id == response_id))
+    if resp is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
+    role = actor.role.name if actor.role else ""
+    if role == ROLE_FIELD_WORKER and resp.worker_id != actor.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+    return serialize_response(resp)
+
+
+async def upload_response_attachment(
+    db: AsyncSession,
+    *,
+    response_id: uuid.UUID,
+    question_id: uuid.UUID | None,
+    file: UploadFile,
+    worker: User,
+) -> AttachmentOut:
+    resp = await db.scalar(select(SurveyResponse).where(SurveyResponse.id == response_id))
+    if resp is None or resp.worker_id != worker.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+
+    orig_name = Path(file.filename or "upload.bin").name
+    ext = Path(orig_name).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"File extension '{ext}' is not allowed",
+        )
+
+    content = await file.read()
+    max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    if len(content) == 0 or len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"File must be between 1 byte and {settings.MAX_UPLOAD_SIZE_MB} MB",
+        )
+
+    safe_filename = f"{uuid.uuid4().hex}{ext}"
+    dest = settings.upload_path / safe_filename
+    dest.write_bytes(content)
+
+    att = Attachment(
+        response_id=resp.id,
+        question_id=question_id,
+        uploaded_by=worker.id,
+        file_name=orig_name,
+        mime_type=file.content_type or "application/octet-stream",
+        file_size_bytes=len(content),
+        storage_path=str(dest),
+    )
+    db.add(att)
+    await db.commit()
+    await db.refresh(att)
+    return AttachmentOut(
+        id=att.id,
+        question_id=att.question_id,
+        file_name=att.file_name,
+        mime_type=att.mime_type,
+        file_size_bytes=att.file_size_bytes,
+        created_at=att.created_at,
+    )

@@ -6,7 +6,9 @@ from app.core.database import get_db
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR, require_admin
 from app.models.audit import AuditLog, SystemSetting
 from app.models.rbac import Role
+from app.models.response import SurveyResponse
 from app.models.survey import Survey
+from app.models.task import Task
 from app.models.team import Team
 from app.models.user import User
 from app.schemas.admin import (
@@ -121,6 +123,32 @@ async def get_admin_overview(
         )
         or 0
     )
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    total_tasks = int((await db.scalar(select(func.count(Task.id)))) or 0)
+    overdue_tasks = int(
+        (
+            await db.scalar(
+                select(func.count(Task.id)).where(
+                    Task.deadline < now,
+                    Task.status.notin_(["completed", "cancelled", "submitted"]),
+                )
+            )
+        )
+        or 0
+    )
+    total_responses = int((await db.scalar(select(func.count(SurveyResponse.id)))) or 0)
+    flagged_responses = int(
+        (
+            await db.scalar(
+                select(func.count(SurveyResponse.id)).where(
+                    SurveyResponse.risk_level.in_(["medium", "high"])
+                )
+            )
+        )
+        or 0
+    )
     recent_audit, _ = await _fetch_audit_entries(db, limit=10, offset=0)
 
     return AdminOverviewResponse(
@@ -132,10 +160,10 @@ async def get_admin_overview(
         active_teams_count=active_teams_count,
         total_surveys=total_surveys,
         active_surveys=active_surveys,
-        total_tasks=0,
-        overdue_tasks=0,
-        total_responses=0,
-        flagged_responses=0,
+        total_tasks=total_tasks,
+        overdue_tasks=overdue_tasks,
+        total_responses=total_responses,
+        flagged_responses=flagged_responses,
         recent_audit_events=recent_audit,
     )
 

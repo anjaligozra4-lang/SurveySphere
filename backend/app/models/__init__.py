@@ -1,6 +1,7 @@
 from app.models.audit import AuditLog, SystemSetting
 from app.models.auth import PasswordResetToken, RefreshToken, UserSession
 from app.models.rbac import Permission, Role, RolePermission
+from app.models.response import Attachment, ResponseAnswer, SurveyResponse
 from app.models.survey import (
     Question,
     QuestionCondition,
@@ -13,10 +14,12 @@ from app.models.survey import (
     SurveySection,
     SurveyVersion,
 )
+from app.models.task import Task, TaskHistory
 from app.models.team import Team, TeamMember
 from app.models.user import User
 
 __all__ = [
+    "Attachment",
     "AuditLog",
     "PasswordResetToken",
     "Permission",
@@ -25,15 +28,19 @@ __all__ = [
     "QuestionOption",
     "QuestionTemplate",
     "RefreshToken",
+    "ResponseAnswer",
     "Role",
     "RolePermission",
     "Survey",
     "SurveyAssignment",
     "SurveyCategory",
     "SurveyLocation",
+    "SurveyResponse",
     "SurveySection",
     "SurveyVersion",
     "SystemSetting",
+    "Task",
+    "TaskHistory",
     "Team",
     "TeamMember",
     "User",
