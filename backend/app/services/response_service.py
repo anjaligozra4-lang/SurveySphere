@@ -19,12 +19,15 @@ from app.schemas.responses import (
     OfflineSyncBatchRequest,
     OfflineSyncBatchResponse,
     OfflineSyncItemResult,
+    QualityFlagOut,
     ResponseAnswerOut,
     ResponseDraftRequest,
+    ResponseReviewOut,
     ResponseSubmitPayload,
     SurveyResponseOut,
 )
 from app.services.audit_service import record_audit_log
+from app.services.quality_service import evaluate_response_quality
 
 settings = get_settings()
 
@@ -80,6 +83,30 @@ def serialize_response(resp: SurveyResponse) -> SurveyResponseOut:
                 created_at=att.created_at,
             )
             for att in resp.attachments
+        ],
+        quality_flags=[
+            QualityFlagOut(
+                id=f.id,
+                rule_code=f.rule_code,
+                detector_type=f.detector_type,
+                severity=f.severity,
+                score_impact=f.score_impact,
+                explanation=f.explanation,
+                created_at=f.created_at,
+            )
+            for f in resp.quality_flags
+        ],
+        reviews=[
+            ResponseReviewOut(
+                id=rv.id,
+                reviewer_id=rv.reviewer_id,
+                reviewer_name=rv.reviewer.full_name if rv.reviewer else None,
+                decision=rv.decision,
+                reason=rv.reason,
+                correction_notes=rv.correction_notes,
+                created_at=rv.created_at,
+            )
+            for rv in resp.reviews
         ],
         created_at=resp.created_at,
         updated_at=resp.updated_at,
@@ -237,6 +264,8 @@ async def submit_response(
                 note="Survey response submitted",
             )
         )
+
+    await evaluate_response_quality(db, resp)
 
     await record_audit_log(
         db,
@@ -436,6 +465,9 @@ async def sync_offline_batch(
         db.add(resp)
         await db.flush()
         await _upsert_answers(db, resp, item.answers)
+        await db.flush()
+        await db.refresh(resp)
+        await evaluate_response_quality(db, resp)
 
         if task.status in {"assigned", "accepted", "in_progress", "rejected"}:
             prev = task.status

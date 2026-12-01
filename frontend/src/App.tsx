@@ -11,6 +11,7 @@ import LandingPage from '@/pages/LandingPage';
 import LoginPage from '@/pages/LoginPage';
 import ProfilePage from '@/pages/ProfilePage';
 import ResetPasswordPage from '@/pages/ResetPasswordPage';
+import ResponseReviewPage from '@/pages/responses/ResponseReviewPage';
 import SupervisorOverviewPage from '@/pages/supervisor/SupervisorOverviewPage';
 import SupervisorTeamPage from '@/pages/supervisor/SupervisorTeamPage';
 import SurveyStudioPage from '@/pages/surveys/SurveyStudioPage';
@@ -50,7 +51,7 @@ export default function App() {
           <Route path="overview" element={<AdminOverviewPage />} />
           <Route path="surveys" element={<SurveysListPage />} />
           <Route path="surveys/:surveyId/studio" element={<SurveyStudioPage />} />
-          <Route path="responses" element={<SectionNotice title="Responses" description="Inspect and verify field submissions." />} />
+          <Route path="responses" element={<ResponseReviewPage />} />
           <Route path="users" element={<AdminUsersPage />} />
           <Route path="teams" element={<AdminTeamsPage />} />
           <Route path="tasks" element={<TasksManagementPage />} />
@@ -72,7 +73,7 @@ export default function App() {
           <Route path="team" element={<SupervisorTeamPage />} />
           <Route path="tasks" element={<TasksManagementPage />} />
           <Route path="tracking" element={<LiveTrackingPage />} />
-          <Route path="reviews" element={<SectionNotice title="Response Review" description="Approve, reject, or request corrections." />} />
+          <Route path="reviews" element={<ResponseReviewPage />} />
           <Route path="reports" element={<SectionNotice title="Team Reports" description="Generate and export team-level reports." />} />
           <Route path="settings" element={<ProfilePage />} />
         </Route>

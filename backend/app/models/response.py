@@ -61,6 +61,16 @@ class SurveyResponse(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     attachments: Mapped[list["Attachment"]] = relationship(
         "Attachment", back_populates="response", cascade="all, delete-orphan", lazy="selectin"
     )
+    quality_flags: Mapped[list["QualityFlag"]] = relationship(
+        "QualityFlag", back_populates="response", cascade="all, delete-orphan", lazy="selectin"
+    )
+    reviews: Mapped[list["ResponseReview"]] = relationship(
+        "ResponseReview",
+        back_populates="response",
+        cascade="all, delete-orphan",
+        order_by="ResponseReview.created_at.desc()",
+        lazy="selectin",
+    )
 
 
 class ResponseAnswer(Base, UUIDPrimaryKeyMixin):
