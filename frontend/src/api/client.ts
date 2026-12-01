@@ -1,0 +1,130 @@
+import type { TokenPairResponse } from '@/types/auth';
+
+const API_BASE = '/api/v1';
+
+const ACCESS_KEY = 'surveysphere_access_token';
+const REFRESH_KEY = 'surveysphere_refresh_token';
+const STORAGE_MODE_KEY = 'surveysphere_storage_mode';
+
+function getStorage(): Storage {
+  const mode = localStorage.getItem(STORAGE_MODE_KEY);
+  return mode === 'local' ? localStorage : sessionStorage;
+}
+
+export function saveTokens(access: string, refresh: string, rememberMe: boolean): void {
+  localStorage.setItem(STORAGE_MODE_KEY, rememberMe ? 'local' : 'session');
+  const target = rememberMe ? localStorage : sessionStorage;
+  const other = rememberMe ? sessionStorage : localStorage;
+  other.removeItem(ACCESS_KEY);
+  other.removeItem(REFRESH_KEY);
+  target.setItem(ACCESS_KEY, access);
+  target.setItem(REFRESH_KEY, refresh);
+}
+
+export function getAccessToken(): string | null {
+  return localStorage.getItem(ACCESS_KEY) ?? sessionStorage.getItem(ACCESS_KEY);
+}
+
+export function getRefreshToken(): string | null {
+  return localStorage.getItem(REFRESH_KEY) ?? sessionStorage.getItem(REFRESH_KEY);
+}
+
+export function clearTokens(): void {
+  localStorage.removeItem(ACCESS_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+  sessionStorage.removeItem(ACCESS_KEY);
+  sessionStorage.removeItem(REFRESH_KEY);
+  localStorage.removeItem(STORAGE_MODE_KEY);
+}
+
+let refreshPromise: Promise<string | null> | null = null;
+
+async function attemptTokenRefresh(): Promise<string | null> {
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) return null;
+
+  if (!refreshPromise) {
+    refreshPromise = (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refresh_token: refreshToken }),
+        });
+        if (!res.ok) {
+          clearTokens();
+          return null;
+        }
+        const data = (await res.json()) as TokenPairResponse;
+        const rememberMe = getStorage() === localStorage;
+        saveTokens(data.access_token, data.refresh_token, rememberMe);
+        return data.access_token;
+      } catch {
+        return null;
+      } finally {
+        refreshPromise = null;
+      }
+    })();
+  }
+  return refreshPromise;
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit & { skipAuth?: boolean } = {}
+): Promise<T> {
+  const { skipAuth, headers, ...rest } = options;
+  const reqHeaders = new Headers(headers);
+  if (!(rest.body instanceof FormData) && !reqHeaders.has('Content-Type')) {
+    reqHeaders.set('Content-Type', 'application/json');
+  }
+
+  if (!skipAuth) {
+    const token = getAccessToken();
+    if (token) {
+      reqHeaders.set('Authorization', `Bearer ${token}`);
+    }
+  }
+
+  let response = await fetch(`${API_BASE}${path}`, {
+    ...rest,
+    headers: reqHeaders,
+  });
+
+  if (response.status === 401 && !skipAuth) {
+    const newToken = await attemptTokenRefresh();
+    if (newToken) {
+      reqHeaders.set('Authorization', `Bearer ${newToken}`);
+      response = await fetch(`${API_BASE}${path}`, {
+        ...rest,
+        headers: reqHeaders,
+      });
+    }
+  }
+
+  if (!response.ok) {
+    let detail = `Request failed (${response.status})`;
+    try {
+      const errBody = await response.json();
+      if (typeof errBody?.detail === 'string') {
+        detail = errBody.detail;
+      }
+    } catch {
+      // ignore non-json error response
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
