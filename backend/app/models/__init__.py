@@ -1,5 +1,6 @@
 from app.models.audit import AuditLog, SystemSetting
 from app.models.auth import PasswordResetToken, RefreshToken, UserSession
+from app.models.quality import QualityFlag, ResponseReview
 from app.models.rbac import Permission, Role, RolePermission
 from app.models.response import Attachment, ResponseAnswer, SurveyResponse
 from app.models.survey import (
@@ -26,12 +27,14 @@ __all__ = [
     "LocationUpdate",
     "PasswordResetToken",
     "Permission",
+    "QualityFlag",
     "Question",
     "QuestionCondition",
     "QuestionOption",
     "QuestionTemplate",
     "RefreshToken",
     "ResponseAnswer",
+    "ResponseReview",
     "Role",
     "RolePermission",
     "Survey",

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from pydantic import BaseModel, Field
@@ -51,6 +51,32 @@ class AttachmentOut(BaseModel):
     created_at: datetime
 
 
+class QualityFlagOut(BaseModel):
+    id: uuid.UUID
+    rule_code: str
+    detector_type: str
+    severity: str
+    score_impact: float
+    explanation: str
+    created_at: datetime
+
+
+class ResponseReviewOut(BaseModel):
+    id: uuid.UUID
+    reviewer_id: uuid.UUID
+    reviewer_name: str | None = None
+    decision: str
+    reason: str
+    correction_notes: str | None
+    created_at: datetime
+
+
+class ResponseReviewRequest(BaseModel):
+    decision: Literal["approved", "rejected", "correction_requested"]
+    reason: str = Field(min_length=3, max_length=1000)
+    correction_notes: str | None = Field(default=None, max_length=2000)
+
+
 class SurveyResponseOut(BaseModel):
     id: uuid.UUID
     idempotency_key: uuid.UUID
@@ -71,6 +97,8 @@ class SurveyResponseOut(BaseModel):
     risk_level: str | None
     answers: list[ResponseAnswerOut]
     attachments: list[AttachmentOut]
+    quality_flags: list[QualityFlagOut] = Field(default_factory=list)
+    reviews: list[ResponseReviewOut] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

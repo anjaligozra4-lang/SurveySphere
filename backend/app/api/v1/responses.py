@@ -4,17 +4,22 @@ from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.permissions import get_current_user, require_field_worker
+from app.core.permissions import (
+    get_current_user,
+    require_field_worker,
+    require_supervisor_or_admin,
+)
 from app.models.user import User
 from app.schemas.responses import (
     AttachmentOut,
     OfflineSyncBatchRequest,
     OfflineSyncBatchResponse,
     ResponseDraftRequest,
+    ResponseReviewRequest,
     ResponseSubmitPayload,
     SurveyResponseOut,
 )
-from app.services import response_service
+from app.services import quality_service, response_service
 
 router = APIRouter(prefix="/responses", tags=["Responses"])
 
@@ -74,6 +79,26 @@ async def sync_offline_batch(
     return await response_service.sync_offline_batch(
         db, payload=payload, worker=worker, ip_address=_client_ip(request)
     )
+
+
+@router.post("/{response_id}/review", response_model=SurveyResponseOut)
+async def review_response(
+    response_id: uuid.UUID,
+    payload: ResponseReviewRequest,
+    request: Request,
+    reviewer: User = Depends(require_supervisor_or_admin),
+    db: AsyncSession = Depends(get_db),
+) -> SurveyResponseOut:
+    updated = await quality_service.review_survey_response(
+        db,
+        response_id=response_id,
+        decision=payload.decision,
+        reason=payload.reason,
+        correction_notes=payload.correction_notes,
+        reviewer=reviewer,
+        ip_address=_client_ip(request),
+    )
+    return response_service.serialize_response(updated)
 
 
 @router.get("/{response_id}", response_model=SurveyResponseOut)
