@@ -1,0 +1,81 @@
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
+
+export type TaskStatus =
+  | 'pending'
+  | 'assigned'
+  | 'accepted'
+  | 'in_progress'
+  | 'submitted'
+  | 'under_review'
+  | 'completed'
+  | 'rejected'
+  | 'cancelled';
+
+export interface TaskSummary {
+  id: string;
+  survey_id: string;
+  survey_title: string;
+  survey_version_id: string;
+  team_id: string | null;
+  team_name: string | null;
+  assigned_to_id: string | null;
+  assigned_to_name: string | null;
+  location_id: string | null;
+  location_name: string | null;
+  location_latitude: number | null;
+  location_longitude: number | null;
+  location_radius_meters: number | null;
+  title: string;
+  instructions: string | null;
+  priority: TaskPriority;
+  status: TaskStatus;
+  deadline: string | null;
+  is_overdue: boolean;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkerRecommendation {
+  worker_id: string;
+  full_name: string;
+  email: string;
+  active_task_count: number;
+  distance_km: number | null;
+  score: number;
+  reasons: string[];
+}
+
+export interface SurveyResponseItem {
+  id: string;
+  idempotency_key: string;
+  task_id: string;
+  task_title: string | null;
+  survey_version_id: string;
+  worker_id: string;
+  worker_name: string | null;
+  status: string;
+  submitted_at: string | null;
+  duration_seconds: number | null;
+  gps_latitude: number | null;
+  gps_longitude: number | null;
+  is_offline_sync: boolean;
+  quality_score: number | null;
+  risk_level: string | null;
+  answers: Array<{
+    id: string;
+    question_id: string;
+    answer_text: string | null;
+    answer_numeric: number | null;
+    answer_json: unknown;
+  }>;
+  attachments: Array<{
+    id: string;
+    question_id: string | null;
+    file_name: string;
+    mime_type: string;
+    file_size_bytes: number;
+  }>;
+  created_at: string;
+  updated_at: string;
+}
