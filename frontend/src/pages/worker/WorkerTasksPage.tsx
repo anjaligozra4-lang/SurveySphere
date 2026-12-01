@@ -1,0 +1,147 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { HelpCircle, MapPin, Play } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { apiFetch, ApiError } from '@/api/client';
+import type { TaskSummary } from '@/types/task';
+
+export default function WorkerTasksPage() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [helpTaskId, setHelpTaskId] = useState<string | null>(null);
+  const [helpText, setHelpText] = useState('');
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const { data: tasks = [], isLoading } = useQuery({
+    queryKey: ['worker-tasks'],
+    queryFn: () => apiFetch<TaskSummary[]>('/tasks'),
+  });
+
+  const transition = useMutation({
+    mutationFn: ({ id, status }: { id: string; status: string }) =>
+      apiFetch(`/tasks/${id}/status`, { method: 'POST', body: JSON.stringify({ status }) }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['worker-tasks'] }),
+    onError: (err) => setMsg(err instanceof ApiError ? err.message : 'Status update failed'),
+  });
+
+  const sendHelp = useMutation({
+    mutationFn: () =>
+      apiFetch<{ message: string }>(`/tasks/${helpTaskId}/request-assistance`, {
+        method: 'POST',
+        body: JSON.stringify({ message: helpText }),
+      }),
+    onSuccess: (res) => {
+      setMsg(res.message);
+      setHelpTaskId(null);
+      setHelpText('');
+    },
+  });
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-2xl font-bold">My Field Tasks</h1>
+        <p className="text-sm opacity-75">Accept tasks, review survey zones, and start collection.</p>
+      </div>
+
+      {msg && (
+        <div className="rounded-xl bg-[#B9F12F] text-[#0B3048] px-4 py-3 text-sm font-semibold">
+          {msg}
+        </div>
+      )}
+
+      {isLoading ? (
+        <p className="text-sm opacity-70">Loading your tasks...</p>
+      ) : tasks.length === 0 ? (
+        <div className="rounded-2xl border border-[#0B3048]/15 p-8 text-center text-sm opacity-75">
+          No tasks assigned to you yet.
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {tasks.map((t) => (
+            <div
+              key={t.id}
+              className="rounded-2xl border border-[#0B3048]/15 dark:border-[#F2F0E9]/15 p-4 space-y-3"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="font-bold">{t.title}</h2>
+                  <p className="text-xs opacity-75">{t.survey_title}</p>
+                </div>
+                <span className="rounded-full bg-[#B9F12F] text-[#0B3048] px-2.5 py-0.5 text-xs font-bold capitalize">
+                  {t.status.replace('_', ' ')}
+                </span>
+              </div>
+
+              {t.instructions && <p className="text-xs opacity-80">{t.instructions}</p>}
+
+              {t.location_name && (
+                <div className="text-xs flex items-center gap-1.5 opacity-75">
+                  <MapPin className="h-3.5 w-3.5" />
+                  <span>{t.location_name}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                {t.status === 'assigned' && (
+                  <button
+                    type="button"
+                    onClick={() => transition.mutate({ id: t.id, status: 'accepted' })}
+                    className="rounded-lg bg-[#0B3048] text-[#F2F0E9] px-3.5 py-2 text-xs font-bold"
+                  >
+                    Accept Task
+                  </button>
+                )}
+                {['assigned', 'accepted', 'in_progress', 'rejected'].includes(t.status) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (t.status === 'assigned') {
+                        await transition.mutateAsync({ id: t.id, status: 'accepted' });
+                      }
+                      if (t.status !== 'in_progress') {
+                        await transition.mutateAsync({ id: t.id, status: 'in_progress' });
+                      }
+                      navigate(`/worker/tasks/${t.id}/conduct`);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#B9F12F] text-[#0B3048] px-4 py-2 text-xs font-bold"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Conduct Survey
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setHelpTaskId(t.id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#0B3048]/25 px-3 py-2 text-xs font-semibold"
+                >
+                  <HelpCircle className="h-3.5 w-3.5" />
+                  Need Help
+                </button>
+              </div>
+
+              {helpTaskId === t.id && (
+                <div className="pt-2 flex gap-2">
+                  <input
+                    value={helpText}
+                    onChange={(e) => setHelpText(e.target.value)}
+                    placeholder="Describe the issue for your supervisor..."
+                    className="flex-1 rounded-lg border border-[#0B3048]/20 bg-white px-3 py-1.5 text-xs text-[#0B3048]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!helpText.trim()}
+                    onClick={() => sendHelp.mutate()}
+                    className="rounded-lg bg-[#0B3048] text-[#B9F12F] px-3 py-1.5 text-xs font-bold"
+                  >
+                    Send
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
