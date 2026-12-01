@@ -1,6 +1,10 @@
+import uuid
+
 from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.client import ConfigurableLLMClient
+from app.ai.insights import SurveyInsightsResponse, generate_grounded_survey_insights
 from app.ai.smart_questions import (
     generate_smart_questions,
     improve_questions,
@@ -8,6 +12,7 @@ from app.ai.smart_questions import (
     translate_questions,
 )
 from app.core.config import get_settings
+from app.core.database import get_db
 from app.core.permissions import require_supervisor_or_admin, require_survey_draft_access
 from app.models.user import User
 from app.schemas.ai import (
@@ -67,3 +72,12 @@ async def ai_form_assistant(
     _: User = Depends(require_survey_draft_access),
 ) -> AIFormAssistantResponse:
     return await run_form_assistant(payload)
+
+
+@router.post("/surveys/{survey_id}/insights", response_model=SurveyInsightsResponse)
+async def ai_survey_insights(
+    survey_id: uuid.UUID,
+    _: User = Depends(require_supervisor_or_admin),
+    db: AsyncSession = Depends(get_db),
+) -> SurveyInsightsResponse:
+    return await generate_grounded_survey_insights(db, survey_id=survey_id)

@@ -6,10 +6,13 @@ import AdminOverviewPage from '@/pages/admin/AdminOverviewPage';
 import AdminSettingsPage from '@/pages/admin/AdminSettingsPage';
 import AdminTeamsPage from '@/pages/admin/AdminTeamsPage';
 import AdminUsersPage from '@/pages/admin/AdminUsersPage';
+import AnalyticsPage from '@/pages/analytics/AnalyticsPage';
 import ForgotPasswordPage from '@/pages/ForgotPasswordPage';
 import LandingPage from '@/pages/LandingPage';
 import LoginPage from '@/pages/LoginPage';
+import NotificationsPage from '@/pages/notifications/NotificationsPage';
 import ProfilePage from '@/pages/ProfilePage';
+import ReportsPage from '@/pages/reports/ReportsPage';
 import ResetPasswordPage from '@/pages/ResetPasswordPage';
 import ResponseReviewPage from '@/pages/responses/ResponseReviewPage';
 import SupervisorOverviewPage from '@/pages/supervisor/SupervisorOverviewPage';
@@ -23,18 +26,6 @@ import WorkerDraftsPage from '@/pages/worker/WorkerDraftsPage';
 import WorkerOverviewPage from '@/pages/worker/WorkerOverviewPage';
 import WorkerSubmissionsPage from '@/pages/worker/WorkerSubmissionsPage';
 import WorkerTasksPage from '@/pages/worker/WorkerTasksPage';
-
-function SectionNotice({ title, description }: { title: string; description: string }) {
-  return (
-    <div className="rounded-2xl border border-[#0B3048]/15 dark:border-[#F2F0E9]/15 bg-[#F2F0E9] dark:bg-[#0B3048] p-6">
-      <span className="inline-block rounded-full bg-[#B9F12F] text-[#0B3048] px-3 py-0.5 text-xs font-bold">
-        Module Ready in Upcoming Phase
-      </span>
-      <h1 className="mt-3 text-2xl font-bold">{title}</h1>
-      <p className="mt-1.5 text-sm opacity-75">{description}</p>
-    </div>
-  );
-}
 
 export default function App() {
   return (
@@ -56,8 +47,8 @@ export default function App() {
           <Route path="teams" element={<AdminTeamsPage />} />
           <Route path="tasks" element={<TasksManagementPage />} />
           <Route path="tracking" element={<LiveTrackingPage />} />
-          <Route path="analytics" element={<SectionNotice title="Analytics" description="Real-time survey completion and quality analytics." />} />
-          <Route path="reports" element={<SectionNotice title="Reports" description="Export filtered CSV, Excel, and PDF reports." />} />
+          <Route path="analytics" element={<AnalyticsPage />} />
+          <Route path="reports" element={<ReportsPage />} />
           <Route path="audit-logs" element={<AdminAuditLogsPage />} />
           <Route path="settings" element={<AdminSettingsPage />} />
         </Route>
@@ -74,7 +65,7 @@ export default function App() {
           <Route path="tasks" element={<TasksManagementPage />} />
           <Route path="tracking" element={<LiveTrackingPage />} />
           <Route path="reviews" element={<ResponseReviewPage />} />
-          <Route path="reports" element={<SectionNotice title="Team Reports" description="Generate and export team-level reports." />} />
+          <Route path="reports" element={<ReportsPage />} />
           <Route path="settings" element={<ProfilePage />} />
         </Route>
       </Route>
@@ -89,7 +80,7 @@ export default function App() {
           <Route path="conduct" element={<ConductSurveyPage />} />
           <Route path="drafts" element={<WorkerDraftsPage />} />
           <Route path="submissions" element={<WorkerSubmissionsPage />} />
-          <Route path="notifications" element={<SectionNotice title="Notifications" description="Task alerts, review updates, and messages." />} />
+          <Route path="notifications" element={<NotificationsPage />} />
           <Route path="profile" element={<ProfilePage />} />
         </Route>
       </Route>

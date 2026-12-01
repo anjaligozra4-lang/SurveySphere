@@ -22,6 +22,7 @@ from app.schemas.tasks import (
     WorkerRecommendation,
 )
 from app.services.audit_service import record_audit_log
+from app.services.notification_service import create_notification
 
 ALLOWED_TASK_TRANSITIONS: dict[str, set[str]] = {
     "pending": {"assigned", "cancelled"},
@@ -262,6 +263,15 @@ async def create_task(
         resource_id=str(task.id),
         ip_address=ip_address,
     )
+    if task.assigned_to_id:
+        await create_notification(
+            db,
+            user_id=task.assigned_to_id,
+            notif_type="task_assigned",
+            title="New Task Assigned",
+            body=f"You have been assigned: {task.title}",
+            link_url="/worker/tasks",
+        )
     await db.commit()
     return await get_task_detail(db, task_id=task.id, actor=actor)
 

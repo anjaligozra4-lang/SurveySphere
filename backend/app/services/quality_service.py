@@ -15,6 +15,7 @@ from app.models.task import Task, TaskHistory
 from app.models.team import Team
 from app.models.user import User
 from app.services.audit_service import record_audit_log
+from app.services.notification_service import create_notification
 from app.services.task_service import haversine_km
 
 
@@ -421,6 +422,19 @@ async def review_survey_response(
         resource_id=str(resp.id),
         metadata={"reason": reason},
         ip_address=ip_address,
+    )
+    notif_type = (
+        "response_approved"
+        if decision == "approved"
+        else ("correction_requested" if decision == "correction_requested" else "response_rejected")
+    )
+    await create_notification(
+        db,
+        user_id=resp.worker_id,
+        notif_type=notif_type,
+        title=f"Response {decision.replace('_', ' ').title()}",
+        body=reason,
+        link_url="/worker/submissions",
     )
     await db.commit()
     await db.refresh(resp)

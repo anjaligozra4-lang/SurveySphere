@@ -24,6 +24,7 @@ from app.schemas.tasks import (
 )
 from app.services import survey_service, task_service
 from app.services.audit_service import record_audit_log
+from app.services.notification_service import create_notification
 
 router = APIRouter(prefix="/tasks", tags=["Tasks"])
 
@@ -152,6 +153,14 @@ async def request_assistance(
         resource_id=str(task.id),
         metadata={"message": payload.message},
         ip_address=_client_ip(request),
+    )
+    await create_notification(
+        db,
+        user_id=task.assigned_by_id,
+        notif_type="assistance_requested",
+        title=f"Assistance Requested: {task.title}",
+        body=f"{worker.full_name}: {payload.message}",
+        link_url="/supervisor/tasks",
     )
     await db.commit()
     return MessageResponse(message="Assistance request sent to your supervisor.")
