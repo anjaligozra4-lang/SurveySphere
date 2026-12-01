@@ -55,9 +55,9 @@ export default function LandingPage() {
       <section className="bg-[#0B3048] text-[#F2F0E9] py-20 lg:py-28">
         <div className="max-w-7xl mx-auto px-6 grid lg:grid-cols-12 gap-12 items-center">
           <motion.div
-            initial={{ opacity: 0, y: 12 }}
+            initial={{ opacity: 1, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.35 }}
+            transition={{ duration: 0.2 }}
             className="lg:col-span-7"
           >
             <span className="inline-flex items-center gap-2 rounded-full border border-[#B9F12F]/40 bg-[#B9F12F]/10 px-3.5 py-1 text-xs font-semibold text-[#B9F12F]">
@@ -90,9 +90,9 @@ export default function LandingPage() {
 
           <div className="lg:col-span-5">
             <div className="rounded-2xl bg-[#F2F0E9] text-[#0B3048] p-6 shadow-xl border border-[#0B3048]/10 space-y-4">
-              <div className="flex items-center justify-between border-b border-[#0B3048]/10 pb-3">
+              <div className="flex items-center justify-between gap-2 border-b border-[#0B3048]/10 pb-3">
                 <span className="text-sm font-bold">Operational Command Snapshot</span>
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold bg-[#B9F12F] px-2.5 py-0.5 rounded-full">
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 text-xs font-semibold bg-[#B9F12F] px-2.5 py-0.5 rounded-full">
                   Live Ready
                 </span>
               </div>
