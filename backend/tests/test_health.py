@@ -33,6 +33,13 @@ def test_render_postgres_url_normalization_and_sync_derivation() -> None:
         normalize_postgres_url("postgresql+asyncpg://u:p@host:5432/db", "psycopg")
         == "postgresql+psycopg://u:p@host:5432/db"
     )
+    assert (
+        normalize_postgres_url(
+            "postgresql://u:p@ep-pooler.neon.tech/neondb??sslmode=require&channel_binding=require",
+            "asyncpg",
+        )
+        == "postgresql+asyncpg://u:p@ep-pooler.neon.tech/neondb?ssl=require"
+    )
 
 
 def test_unhandled_500_preserves_cors_headers() -> None:

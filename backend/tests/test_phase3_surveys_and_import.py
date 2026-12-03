@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import uuid
 
-from docx import Document
 import fitz
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -77,6 +76,8 @@ def test_csv_template_generation() -> None:
 
 
 def test_docx_and_pdf_question_extraction() -> None:
+    from docx import Document
+
     # DOCX extraction
     doc = Document()
     doc.add_paragraph("1. How reliable is water supply? [multiple_choice] (required)")

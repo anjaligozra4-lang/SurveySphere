@@ -3,7 +3,6 @@ import io
 import re
 from typing import Iterable
 
-from docx import Document
 import fitz  # PyMuPDF
 from fastapi import HTTPException, status
 import openpyxl
@@ -229,6 +228,8 @@ def parse_and_preview_import(
             ]
             raw_items = _extract_from_tabular_rows(dict_rows)
     elif ext == ".docx":
+        from docx import Document
+
         doc = Document(io.BytesIO(content))
         lines = [p.text for p in doc.paragraphs if p.text.strip()]
         raw_items = _extract_from_lines(lines)
