@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Download, FileSpreadsheet, FileText } from 'lucide-react';
-import { apiFetch, getAccessToken } from '@/api/client';
+import { API_BASE, apiFetch, getAccessToken } from '@/api/client';
 import type { SurveySummary } from '@/types/survey';
 
 export default function ReportsPage() {
@@ -30,7 +30,7 @@ export default function ReportsPage() {
     if (endDate) params.set('end_date', new Date(`${endDate}T23:59:59.999`).toISOString());
 
     const token = getAccessToken();
-    const res = await fetch(`/api/v1/reports/export?${params.toString()}`, {
+    const res = await fetch(`${API_BASE}/reports/export?${params.toString()}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!res.ok) {

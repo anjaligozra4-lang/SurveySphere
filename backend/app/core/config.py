@@ -1,11 +1,49 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import List
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+
+DEFAULT_ASYNC_DATABASE_URL = "postgresql+asyncpg://postgres:CHANGE_ME@127.0.0.1:5432/surveysphere"
+DEFAULT_SYNC_DATABASE_URL = "postgresql+psycopg://postgres:CHANGE_ME@127.0.0.1:5432/surveysphere"
+
+
+def normalize_postgres_url(url: str, driver: str) -> str:
+    """Normalize Render/PostgreSQL connection strings to the expected SQLAlchemy driver scheme."""
+    cleaned = url.strip()
+    if not cleaned:
+        return cleaned
+
+    for prefix in (
+        "postgres://",
+        "postgresql://",
+        "postgresql+asyncpg://",
+        "postgresql+psycopg://",
+        "postgresql+psycopg2://",
+    ):
+        if cleaned.startswith(prefix):
+            cleaned = f"postgresql+{driver}://{cleaned[len(prefix):]}"
+            break
+
+    if driver == "asyncpg" and "sslmode=" in cleaned:
+        parsed = urlparse(cleaned)
+        query_items = parse_qsl(parsed.query, keep_blank_values=True)
+        has_ssl = any(k == "ssl" for k, _ in query_items)
+        updated_items: list[tuple[str, str]] = []
+        for k, v in query_items:
+            if k == "sslmode":
+                if not has_ssl and v:
+                    updated_items.append(("ssl", v))
+                    has_ssl = True
+            else:
+                updated_items.append((k, v))
+        cleaned = urlunparse(parsed._replace(query=urlencode(updated_items)))
+
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -23,9 +61,9 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:5173"
     BACKEND_CORS_ORIGINS: List[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
-    # Database (PostgreSQL 18 on port 5432)
-    DATABASE_URL: str = "postgresql+asyncpg://postgres:CHANGE_ME@127.0.0.1:5432/surveysphere"
-    SYNC_DATABASE_URL: str = "postgresql+psycopg://postgres:CHANGE_ME@127.0.0.1:5432/surveysphere"
+    # Database (PostgreSQL 18 / Render PostgreSQL)
+    DATABASE_URL: str = DEFAULT_ASYNC_DATABASE_URL
+    SYNC_DATABASE_URL: str = DEFAULT_SYNC_DATABASE_URL
 
     # JWT & Auth
     JWT_SECRET_KEY: str = "change-me-in-env-min-32-chars-access"
@@ -82,6 +120,27 @@ class Settings(BaseSettings):
         if isinstance(value, list):
             return value
         return ["http://localhost:5173"]
+
+    @model_validator(mode="after")
+    def normalize_database_urls(self) -> "Settings":
+        has_explicit_async = "DATABASE_URL" in self.model_fields_set and bool(self.DATABASE_URL.strip())
+        has_explicit_sync = "SYNC_DATABASE_URL" in self.model_fields_set and bool(
+            self.SYNC_DATABASE_URL.strip()
+        )
+
+        if has_explicit_async:
+            raw_async = self.DATABASE_URL
+            self.DATABASE_URL = normalize_postgres_url(raw_async, "asyncpg")
+            if not has_explicit_sync:
+                self.SYNC_DATABASE_URL = normalize_postgres_url(raw_async, "psycopg")
+        elif has_explicit_sync:
+            self.SYNC_DATABASE_URL = normalize_postgres_url(self.SYNC_DATABASE_URL, "psycopg")
+            self.DATABASE_URL = normalize_postgres_url(self.SYNC_DATABASE_URL, "asyncpg")
+
+        if has_explicit_sync:
+            self.SYNC_DATABASE_URL = normalize_postgres_url(self.SYNC_DATABASE_URL, "psycopg")
+
+        return self
 
     @property
     def upload_path(self) -> Path:

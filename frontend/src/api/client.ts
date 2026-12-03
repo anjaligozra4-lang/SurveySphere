@@ -1,6 +1,44 @@
 import type { TokenPairResponse } from '@/types/auth';
 
-const API_BASE = '/api/v1';
+const RAW_API_URL = (import.meta.env.VITE_API_URL as string | undefined)?.trim() ?? '';
+
+function normalizeConfiguredOrigin(raw: string): string {
+  const trimmed = raw.replace(/\/+$/, '');
+  if (!trimmed || trimmed.startsWith('/') || /^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return `https://${trimmed}`;
+}
+
+export function resolveApiBase(raw: string): string {
+  const normalized = normalizeConfiguredOrigin(raw);
+  if (!normalized) return '/api/v1';
+  return normalized.endsWith('/api/v1') ? normalized : `${normalized}/api/v1`;
+}
+
+export const API_BASE = resolveApiBase(RAW_API_URL);
+
+export function getTrackingWsUrl(): string {
+  const explicitWs = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
+  if (explicitWs) {
+    const cleanedWs = explicitWs.replace(/\/+$/, '');
+    const withScheme = /^wss?:\/\//i.test(cleanedWs)
+      ? cleanedWs
+      : cleanedWs.startsWith('http')
+        ? cleanedWs.replace(/^http/i, 'ws')
+        : `wss://${cleanedWs}`;
+    return withScheme.endsWith('/ws/tracking') ? withScheme : `${withScheme}/ws/tracking`;
+  }
+
+  const normalizedApi = normalizeConfiguredOrigin(RAW_API_URL);
+  if (normalizedApi && /^https?:\/\//i.test(normalizedApi)) {
+    const backendOrigin = normalizedApi.replace(/\/api\/v1$/, '');
+    return `${backendOrigin.replace(/^http/i, 'ws')}/ws/tracking`;
+  }
+
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws/tracking`;
+}
 
 const ACCESS_KEY = 'surveysphere_access_token';
 const REFRESH_KEY = 'surveysphere_refresh_token';

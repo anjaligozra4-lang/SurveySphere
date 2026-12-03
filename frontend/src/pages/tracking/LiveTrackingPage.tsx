@@ -22,7 +22,7 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react';
-import { apiFetch, ApiError, getAccessToken } from '@/api/client';
+import { apiFetch, ApiError, getAccessToken, getTrackingWsUrl } from '@/api/client';
 import {
   EmptyState,
   ErrorBanner,
@@ -322,11 +322,7 @@ export default function LiveTrackingPage() {
     const connect = () => {
       const token = getAccessToken();
       if (!token || unmounted) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(
-        `${proto}//${window.location.host}/ws/tracking`,
-        ['surveysphere', `bearer.${token}`]
-      );
+      ws = new WebSocket(getTrackingWsUrl(), ['surveysphere', `bearer.${token}`]);
       ws.onopen = () => {
         backoffMs = 2000;
         setWsConnected(true);
