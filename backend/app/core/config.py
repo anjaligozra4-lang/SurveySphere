@@ -29,12 +29,14 @@ def normalize_postgres_url(url: str, driver: str) -> str:
             cleaned = f"postgresql+{driver}://{cleaned[len(prefix):]}"
             break
 
-    if driver == "asyncpg" and "sslmode=" in cleaned:
+    if driver == "asyncpg" and ("sslmode=" in cleaned or "channel_binding=" in cleaned):
         parsed = urlparse(cleaned)
         query_items = parse_qsl(parsed.query, keep_blank_values=True)
         has_ssl = any(k == "ssl" for k, _ in query_items)
         updated_items: list[tuple[str, str]] = []
         for k, v in query_items:
+            if k == "channel_binding":
+                continue
             if k == "sslmode":
                 if not has_ssl and v:
                     updated_items.append(("ssl", v))

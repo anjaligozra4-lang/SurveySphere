@@ -1,7 +1,9 @@
 from contextlib import asynccontextmanager
+import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.api.v1 import api_router
@@ -9,6 +11,7 @@ from app.api.v1.tracking import ws_router as tracking_ws_router
 from app.core.config import get_settings
 from app.core.database import engine
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
@@ -28,6 +31,23 @@ app = FastAPI(
     openapi_url="/openapi.json",
     lifespan=lifespan,
 )
+
+@app.middleware("http")
+async def catch_unhandled_exceptions(request: Request, call_next):
+    try:
+        return await call_next(request)
+    except Exception as exc:
+        logger.exception(
+            "Unhandled server error on %s %s: %s",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error"},
+        )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -52,5 +72,6 @@ async def db_health_check() -> dict[str, str]:
         async with engine.connect() as conn:
             await conn.execute(text("SELECT 1"))
         return {"status": "connected", "database": "postgresql"}
-    except Exception:
+    except Exception as exc:
+        logger.warning("Database health check failed: %s", type(exc).__name__)
         return {"status": "disconnected", "database": "postgresql"}

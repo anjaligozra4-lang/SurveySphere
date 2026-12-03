@@ -18,7 +18,7 @@ def test_render_postgres_url_normalization_and_sync_derivation() -> None:
 
     s2 = Settings(
         _env_file=None,
-        DATABASE_URL="postgresql://user:pass@dpg-123-a.singapore-postgres.render.com/surveysphere?sslmode=require",
+        DATABASE_URL="postgresql://user:pass@dpg-123-a.singapore-postgres.render.com/surveysphere?sslmode=require&channel_binding=require",
     )
     assert (
         s2.DATABASE_URL
@@ -26,10 +26,25 @@ def test_render_postgres_url_normalization_and_sync_derivation() -> None:
     )
     assert (
         s2.SYNC_DATABASE_URL
-        == "postgresql+psycopg://user:pass@dpg-123-a.singapore-postgres.render.com/surveysphere?sslmode=require"
+        == "postgresql+psycopg://user:pass@dpg-123-a.singapore-postgres.render.com/surveysphere?sslmode=require&channel_binding=require"
     )
 
     assert (
         normalize_postgres_url("postgresql+asyncpg://u:p@host:5432/db", "psycopg")
         == "postgresql+psycopg://u:p@host:5432/db"
     )
+
+
+def test_unhandled_500_preserves_cors_headers() -> None:
+    def boom() -> None:
+        raise RuntimeError("simulated db outage")
+
+    app.add_api_route("/_test-boom", boom, methods=["GET"])
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        res = client.get("/_test-boom", headers={"Origin": "http://localhost:5173"})
+        assert res.status_code == 500
+        assert res.json() == {"detail": "Internal server error"}
+        assert res.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    finally:
+        app.router.routes = [r for r in app.router.routes if getattr(r, "path", None) != "/_test-boom"]
