@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { KeyRound, Laptop, Loader2, Trash2, UserCheck } from 'lucide-react';
+import { KeyRound, Laptop, Loader2, Palette, Trash2, UserCheck } from 'lucide-react';
 import { apiFetch, ApiError } from '@/api/client';
+import { ThemeSelectorCards } from '@/components/ThemeSwitcher';
 import { useAuth } from '@/context/AuthContext';
 import type { SessionInfo } from '@/types/auth';
 
@@ -63,10 +64,22 @@ export default function ProfilePage() {
     <div className="max-w-4xl space-y-6">
       <div>
         <h1 className="text-2xl font-bold">Profile & Security</h1>
-        <p className="text-sm text-[#0B3048]/70 dark:text-[#F2F0E9]/70">
+        <p className="text-sm text-[var(--ss-text-muted)]">
           Manage your personal details, password, and active login sessions.
         </p>
       </div>
+
+      {/* Appearance & Theme */}
+      <section className="rounded-2xl bg-[var(--ss-bg-surface)] border border-[var(--ss-border)] p-6 space-y-4">
+        <div className="flex items-center gap-2 font-bold">
+          <Palette className="h-5 w-5" />
+          <h2>Appearance & Theme</h2>
+        </div>
+        <p className="text-xs text-[var(--ss-text-muted)]">
+          Switch between Warm Mineral Light and Mineral Charcoal Dark across your entire workspace without refreshing.
+        </p>
+        <ThemeSelectorCards />
+      </section>
 
       {/* Personal Info */}
       <section className="rounded-2xl bg-[#F2F0E9] dark:bg-[#0B3048] border border-[#0B3048]/15 dark:border-[#F2F0E9]/15 p-6 space-y-4">

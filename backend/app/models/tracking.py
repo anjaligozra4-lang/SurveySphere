@@ -54,6 +54,7 @@ class LocationUpdate(Base):
     longitude: Mapped[float] = mapped_column(Float, nullable=False)
     accuracy_meters: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     speed_mps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    heading_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now(), nullable=False, index=True
     )

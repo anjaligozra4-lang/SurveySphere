@@ -1,5 +1,7 @@
-import uuid
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+import uuid
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -7,6 +9,13 @@ import pytest
 
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR, get_current_user
 from app.main import app
+from app.models.audit import SystemSetting
+from app.models.notification import Notification
+from app.models.response import ResponseAnswer, SurveyResponse
+from app.models.task import Task, TaskHistory
+from app.schemas.responses import AnswerInput, ResponseDraftRequest
+from app.schemas.tasks import TaskAssignRequest
+from app.services import response_service, task_service
 from app.services.task_service import haversine_km, validate_task_transition
 
 
@@ -53,5 +62,628 @@ def test_worker_cannot_create_or_assign_tasks() -> None:
             == 403
         )
         assert client.get("/api/v1/tasks/recommendations").status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_non_worker_blocked_from_saving_response_draft() -> None:
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="admin@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_ADMIN),
+        is_active=True,
+        can_create_survey_drafts=True,
+    )
+    app.dependency_overrides[get_current_user] = lambda: admin
+    client = TestClient(app)
+    try:
+        res = client.post(
+            "/api/v1/responses/draft",
+            json={"task_id": str(uuid.uuid4()), "answers": []},
+        )
+        assert res.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_upsert_answers_never_triggers_unloaded_relationship_and_dedupes() -> None:
+    version_id = uuid.uuid4()
+    resp_id = uuid.uuid4()
+    q1 = uuid.uuid4()
+    q2 = uuid.uuid4()
+
+    # ORM SurveyResponse attached to nothing (answers would raise DetachedInstanceError if touched)
+    resp = SurveyResponse(
+        id=resp_id,
+        idempotency_key=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        survey_version_id=version_id,
+        worker_id=uuid.uuid4(),
+        status="draft",
+    )
+
+    existing_q1 = ResponseAnswer(
+        id=uuid.uuid4(),
+        response_id=resp_id,
+        question_id=q1,
+        answer_text="24",
+        answer_numeric=24,
+        answer_json=None,
+    )
+
+    db = AsyncMock()
+    db.add = lambda obj: added.append(obj)
+    added: list[ResponseAnswer] = []
+    db.scalars = AsyncMock(
+        side_effect=[
+            SimpleNamespace(all=lambda: [q1, q2]),
+            SimpleNamespace(all=lambda: [existing_q1]),
+        ]
+    )
+
+    await response_service._upsert_answers(
+        db,
+        resp,
+        [
+            AnswerInput(question_id=q1, answer_text="28", answer_numeric=28),
+            AnswerInput(question_id=q2, answer_text="water_supply"),
+            # Duplicate question_id in same payload updates newly added row instead of inserting twice
+            AnswerInput(question_id=q2, answer_text="roads_infrastructure"),
+        ],
+    )
+
+    assert existing_q1.answer_text == "28"
+    assert existing_q1.answer_numeric == 28
+    assert len(added) == 1
+    assert added[0].question_id == q2
+    assert added[0].answer_text == "roads_infrastructure"
+
+
+async def test_upsert_answers_rejects_invalid_question_id() -> None:
+    resp = SurveyResponse(
+        id=uuid.uuid4(),
+        idempotency_key=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        survey_version_id=uuid.uuid4(),
+        worker_id=uuid.uuid4(),
+        status="draft",
+    )
+    bad_q = uuid.uuid4()
+    db = AsyncMock()
+    db.scalars = AsyncMock(return_value=SimpleNamespace(all=lambda: []))
+
+    with pytest.raises(HTTPException) as exc:
+        await response_service._upsert_answers(
+            db, resp, [AnswerInput(question_id=bad_q, answer_text="bad")]
+        )
+    assert exc.value.status_code == 400
+
+
+async def test_save_response_draft_first_update_and_reload_flow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+    worker = SimpleNamespace(
+        id=uuid.uuid4(),
+        full_name="Punjab Field Worker 01",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+    )
+    other_worker = SimpleNamespace(
+        id=uuid.uuid4(),
+        full_name="Other Worker",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+    )
+    task_id = uuid.uuid4()
+    version_id = uuid.uuid4()
+    idem_key = uuid.uuid4()
+    q1_id = uuid.uuid4()
+    q2_id = uuid.uuid4()
+
+    task = SimpleNamespace(
+        id=task_id,
+        title="Punjab Public Opinion Survey - Field Collection",
+        assigned_to_id=worker.id,
+        survey_version_id=version_id,
+    )
+
+    stored_answers: dict[uuid.UUID, ResponseAnswer] = {}
+    stored_response: list[SurveyResponse] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self._pending: list[object] = []
+
+        def add(self, obj: object) -> None:
+            if isinstance(obj, SurveyResponse) and getattr(obj, "id", None) is None:
+                obj.id = uuid.uuid4()
+                obj.created_at = now
+                obj.updated_at = now
+            if isinstance(obj, ResponseAnswer) and getattr(obj, "id", None) is None:
+                obj.id = uuid.uuid4()
+            self._pending.append(obj)
+
+        async def flush(self) -> None:
+            for obj in self._pending:
+                if isinstance(obj, SurveyResponse) and obj not in stored_response:
+                    stored_response.append(obj)
+                elif isinstance(obj, ResponseAnswer):
+                    stored_answers[obj.question_id] = obj
+            self._pending.clear()
+
+        async def commit(self) -> None:
+            await self.flush()
+
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM tasks" in sql:
+                return task
+            if "FROM survey_responses" in sql:
+                if not stored_response:
+                    return None
+                r = stored_response[0]
+                return SimpleNamespace(
+                    id=r.id,
+                    idempotency_key=r.idempotency_key,
+                    task_id=r.task_id,
+                    task=task,
+                    survey_version_id=r.survey_version_id,
+                    worker_id=r.worker_id,
+                    worker=worker,
+                    status=r.status,
+                    started_at=r.started_at,
+                    submitted_at=r.submitted_at,
+                    duration_seconds=r.duration_seconds,
+                    gps_latitude=r.gps_latitude,
+                    gps_longitude=r.gps_longitude,
+                    gps_accuracy_meters=r.gps_accuracy_meters,
+                    is_offline_sync=r.is_offline_sync,
+                    quality_score=r.quality_score,
+                    risk_level=r.risk_level,
+                    answers=list(stored_answers.values()),
+                    attachments=[],
+                    quality_flags=[],
+                    reviews=[],
+                    created_at=r.created_at,
+                    updated_at=r.updated_at,
+                )
+            return None
+
+        async def scalars(self, stmt):
+            sql = str(stmt)
+            if "FROM questions" in sql:
+                return SimpleNamespace(all=lambda: [q1_id, q2_id])
+            if "FROM response_answers" in sql:
+                return SimpleNamespace(all=lambda: list(stored_answers.values()))
+            return SimpleNamespace(all=lambda: [])
+
+    db = FakeSession()
+
+    # 1. First draft save with Q1 (age) + Q2 (multiple choice)
+    first = await response_service.save_response_draft(
+        db,  # type: ignore[arg-type]
+        payload=ResponseDraftRequest(
+            idempotency_key=idem_key,
+            task_id=task_id,
+            answers=[
+                AnswerInput(question_id=q1_id, answer_text="31", answer_numeric=31),
+                AnswerInput(question_id=q2_id, answer_text="employment"),
+            ],
+        ),
+        worker=worker,  # type: ignore[arg-type]
+    )
+    assert first.status == "draft"
+    assert len(first.answers) == 2
+    by_q = {a.question_id: a for a in first.answers}
+    assert by_q[q1_id].answer_numeric == 31
+    assert by_q[q2_id].answer_text == "employment"
+
+    # 2. Subsequent update to same draft updates both Q1 and Q2 without duplicates
+    second = await response_service.save_response_draft(
+        db,  # type: ignore[arg-type]
+        payload=ResponseDraftRequest(
+            idempotency_key=idem_key,
+            task_id=task_id,
+            answers=[
+                AnswerInput(question_id=q1_id, answer_text="32", answer_numeric=32),
+                AnswerInput(question_id=q2_id, answer_text="education"),
+            ],
+        ),
+        worker=worker,  # type: ignore[arg-type]
+    )
+    assert second.id == first.id
+    assert len(second.answers) == 2
+    by_q2 = {a.question_id: a for a in second.answers}
+    assert by_q2[q1_id].answer_numeric == 32
+    assert by_q2[q2_id].answer_text == "education"
+
+    # 3. Reloading draft returns saved answers
+    reloaded = await response_service.get_response_detail(
+        db, response_id=first.id, actor=worker  # type: ignore[arg-type]
+    )
+    assert len(reloaded.answers) == 2
+    assert {a.question_id: a.answer_text for a in reloaded.answers} == {
+        q1_id: "32",
+        q2_id: "education",
+    }
+
+    # 4. Ownership enforced: another worker cannot update or view the draft
+    with pytest.raises(HTTPException) as exc_other_save:
+        await response_service.save_response_draft(
+            db,  # type: ignore[arg-type]
+            payload=ResponseDraftRequest(idempotency_key=idem_key, task_id=task_id, answers=[]),
+            worker=other_worker,  # type: ignore[arg-type]
+        )
+    assert exc_other_save.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc_other_get:
+        await response_service.get_response_detail(
+            db, response_id=first.id, actor=other_worker  # type: ignore[arg-type]
+        )
+    assert exc_other_get.value.status_code == 403
+
+    # 5. Unassigned task rejected
+    unassigned_idem = uuid.uuid4()
+    stored_response_backup = list(stored_response)
+    stored_response.clear()
+    with pytest.raises(HTTPException) as exc_task:
+        await response_service.save_response_draft(
+            db,  # type: ignore[arg-type]
+            payload=ResponseDraftRequest(
+                idempotency_key=unassigned_idem, task_id=task_id, answers=[]
+            ),
+            worker=other_worker,  # type: ignore[arg-type]
+        )
+    assert exc_task.value.status_code == 403
+    stored_response.extend(stored_response_backup)
+
+
+async def test_admin_assigns_pending_task_in_place_and_worker_sees_it() -> None:
+    admin_id = uuid.uuid4()
+    worker_id = uuid.uuid4()
+    survey_id = uuid.uuid4()
+    version_id = uuid.uuid4()
+    team_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    deadline = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+
+    admin = SimpleNamespace(
+        id=admin_id,
+        email="admin@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_ADMIN),
+        is_active=True,
+        can_create_survey_drafts=True,
+    )
+    worker = SimpleNamespace(
+        id=worker_id,
+        full_name="Punjab Field Worker 01",
+        email="worker@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+        can_create_survey_drafts=False,
+    )
+
+    task = SimpleNamespace(
+        id=task_id,
+        survey_id=survey_id,
+        survey=SimpleNamespace(title="Punjab Public Opinion Survey"),
+        survey_version_id=version_id,
+        team_id=team_id,
+        team=SimpleNamespace(name="Punjab Regional Team"),
+        assigned_to_id=None,
+        assigned_to=None,
+        assigned_by_id=admin_id,
+        location_id=None,
+        location=None,
+        title="Punjab Public Opinion Survey - GPS Tracking Test",
+        instructions=None,
+        priority="high",
+        status="pending",
+        deadline=deadline,
+        completed_at=None,
+        created_at=now,
+        updated_at=now,
+        history=[],
+    )
+    added_objects: list[object] = []
+
+    class FakeAssignDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM tasks" in sql:
+                return task
+            if "FROM users" in sql:
+                return worker
+            if "FROM notification_preferences" in sql:
+                return None
+            return None
+
+        async def scalars(self, stmt):
+            sql = str(stmt)
+            if "FROM tasks" in sql:
+                items = [task] if task.assigned_to_id == worker_id else []
+                return SimpleNamespace(all=lambda: items)
+            return SimpleNamespace(all=lambda: [])
+
+        def add(self, obj):
+            added_objects.append(obj)
+            if isinstance(obj, TaskHistory):
+                obj.id = uuid.uuid4()
+                obj.created_at = now
+                task.history.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+    db = FakeAssignDB()
+
+    # Before assignment: worker does NOT see the pending unassigned task
+    assert await task_service.list_tasks(db, actor=worker) == []  # type: ignore[arg-type]
+
+    # Admin assigns the worker in-place
+    detail = await task_service.assign_task(
+        db,  # type: ignore[arg-type]
+        task_id=task_id,
+        payload=TaskAssignRequest(assigned_to_id=worker_id, note="Assign GPS test task"),
+        actor=admin,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    task.assigned_to = worker
+
+    # Existing task updated in-place: same ID, deadline, priority, survey, version, team
+    assert detail.id == task_id
+    assert detail.assigned_to_id == worker_id
+    assert detail.status == "assigned"
+    assert detail.priority == "high"
+    assert detail.deadline == deadline
+    assert detail.survey_id == survey_id
+    assert detail.survey_version_id == version_id
+    assert detail.team_id == team_id
+    assert any(isinstance(o, Notification) and o.user_id == worker_id for o in added_objects)
+    assert not any(isinstance(o, Task) for o in added_objects)
+
+    # Worker now sees the task in My Field Tasks
+    worker_tasks = await task_service.list_tasks(db, actor=worker)  # type: ignore[arg-type]
+    assert len(worker_tasks) == 1
+    assert worker_tasks[0].id == task_id
+    assert worker_tasks[0].assigned_to_id == worker_id
+    assert worker_tasks[0].priority == "high"
+    assert worker_tasks[0].deadline == deadline
+    assert worker_tasks[0].survey_id == survey_id
+
+
+async def test_assign_task_preserves_accepted_status_and_rejects_invalid_assignee() -> None:
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="admin@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_ADMIN),
+        is_active=True,
+        can_create_survey_drafts=True,
+    )
+    worker2_id = uuid.uuid4()
+    worker2 = SimpleNamespace(
+        id=worker2_id,
+        full_name="Worker 02",
+        email="w2@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+    )
+    deadline = datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    survey_id = uuid.uuid4()
+    version_id = uuid.uuid4()
+    task = SimpleNamespace(
+        id=uuid.uuid4(),
+        survey_id=survey_id,
+        survey=SimpleNamespace(title="Survey A"),
+        survey_version_id=version_id,
+        team_id=None,
+        team=None,
+        assigned_to_id=uuid.uuid4(),
+        assigned_to=None,
+        assigned_by_id=admin.id,
+        location_id=None,
+        location=None,
+        title="Existing Accepted Task",
+        instructions=None,
+        priority="urgent",
+        status="accepted",
+        deadline=deadline,
+        completed_at=None,
+        created_at=now,
+        updated_at=now,
+        history=[],
+    )
+
+    lookup_user: dict[str, object | None] = {"user": worker2}
+
+    class FakeReassignDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM tasks" in sql:
+                return task
+            if "FROM users" in sql:
+                return lookup_user["user"]
+            return None
+
+        def add(self, obj):
+            if isinstance(obj, TaskHistory):
+                obj.id = uuid.uuid4()
+                obj.created_at = now
+                task.history.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+    db = FakeReassignDB()
+    res = await task_service.assign_task(
+        db,  # type: ignore[arg-type]
+        task_id=task.id,
+        payload=TaskAssignRequest(assigned_to_id=worker2_id),
+        actor=admin,  # type: ignore[arg-type]
+        ip_address=None,
+    )
+    assert res.status == "accepted"
+    assert res.assigned_to_id == worker2_id
+    assert res.priority == "urgent"
+    assert res.deadline == deadline
+    assert res.survey_id == survey_id
+
+    # Non-field-worker / inactive user rejected with 400
+    lookup_user["user"] = SimpleNamespace(
+        id=uuid.uuid4(),
+        role=SimpleNamespace(name=ROLE_SUPERVISOR),
+        is_active=True,
+    )
+    with pytest.raises(HTTPException) as exc_bad_role:
+        await task_service.assign_task(
+            db,  # type: ignore[arg-type]
+            task_id=task.id,
+            payload=TaskAssignRequest(assigned_to_id=uuid.uuid4()),
+            actor=admin,  # type: ignore[arg-type]
+            ip_address=None,
+        )
+    assert exc_bad_role.value.status_code == 400
+
+
+async def test_supervisor_cannot_assign_tasks_unless_explicitly_permitted() -> None:
+    supervisor_id = uuid.uuid4()
+    worker_id = uuid.uuid4()
+    team_id = uuid.uuid4()
+    survey_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    supervisor = SimpleNamespace(
+        id=supervisor_id,
+        email="supervisor@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_SUPERVISOR),
+        is_active=True,
+        can_create_survey_drafts=False,
+    )
+    worker = SimpleNamespace(
+        id=worker_id,
+        full_name="Punjab Field Worker 01",
+        email="worker@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+    )
+    task = SimpleNamespace(
+        id=uuid.uuid4(),
+        survey_id=survey_id,
+        survey=SimpleNamespace(title="Punjab Survey"),
+        survey_version_id=uuid.uuid4(),
+        team_id=team_id,
+        team=SimpleNamespace(name="Punjab Team"),
+        assigned_to_id=None,
+        assigned_to=None,
+        assigned_by_id=uuid.uuid4(),
+        location_id=None,
+        location=None,
+        title="Pending Field Task",
+        instructions=None,
+        priority="high",
+        status="pending",
+        deadline=None,
+        completed_at=None,
+        created_at=now,
+        updated_at=now,
+        history=[],
+    )
+
+    setting_state: dict[str, SystemSetting | None] = {"row": None}
+
+    class FakeSupervisorAuthDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM system_settings" in sql:
+                return setting_state["row"]
+            if "FROM tasks" in sql:
+                return task
+            if "FROM users" in sql:
+                return worker
+            return None
+
+        async def scalars(self, stmt):
+            sql = str(stmt)
+            if "FROM teams" in sql:
+                return SimpleNamespace(all=lambda: [team_id])
+            if "FROM survey_assignments" in sql:
+                return SimpleNamespace(all=lambda: [survey_id])
+            return SimpleNamespace(all=lambda: [])
+
+        def add(self, obj):
+            if isinstance(obj, TaskHistory):
+                obj.id = uuid.uuid4()
+                obj.created_at = now
+                task.history.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+    db = FakeSupervisorAuthDB()
+
+    # 1. Default (no setting row): Supervisor cannot assign
+    perms_default = await task_service.get_task_permissions(db, actor=supervisor)  # type: ignore[arg-type]
+    assert perms_default.can_assign_tasks is False
+    with pytest.raises(HTTPException) as exc_sup_denied:
+        await task_service.assign_task(
+            db,  # type: ignore[arg-type]
+            task_id=task.id,
+            payload=TaskAssignRequest(assigned_to_id=worker_id),
+            actor=supervisor,  # type: ignore[arg-type]
+            ip_address=None,
+        )
+    assert exc_sup_denied.value.status_code == 403
+    assert task.assigned_to_id is None
+
+    # 2. Explicitly permitted via organization_defaults setting: Supervisor can assign within scope
+    setting_state["row"] = SystemSetting(
+        key="organization_defaults",
+        value_json={"allow_supervisor_task_assignment": True},
+    )
+    perms_allowed = await task_service.get_task_permissions(db, actor=supervisor)  # type: ignore[arg-type]
+    assert perms_allowed.can_assign_tasks is True
+    detail = await task_service.assign_task(
+        db,  # type: ignore[arg-type]
+        task_id=task.id,
+        payload=TaskAssignRequest(assigned_to_id=worker_id),
+        actor=supervisor,  # type: ignore[arg-type]
+        ip_address=None,
+    )
+    assert detail.assigned_to_id == worker_id
+    assert detail.status == "assigned"
+
+
+def test_field_worker_blocked_from_assign_endpoint_and_permissions_false() -> None:
+    worker = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="worker@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+        can_create_survey_drafts=False,
+    )
+    app.dependency_overrides[get_current_user] = lambda: worker
+    client = TestClient(app)
+    try:
+        perm_res = client.get("/api/v1/tasks/permissions")
+        assert perm_res.status_code == 200
+        assert perm_res.json() == {"can_assign_tasks": False}
+
+        assign_res = client.post(
+            f"/api/v1/tasks/{uuid.uuid4()}/assign",
+            json={"assigned_to_id": str(uuid.uuid4())},
+        )
+        assert assign_res.status_code == 403
     finally:
         app.dependency_overrides.clear()

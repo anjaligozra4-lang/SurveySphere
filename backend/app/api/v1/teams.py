@@ -65,7 +65,7 @@ async def update_team(
     db: AsyncSession = Depends(get_db),
 ) -> TeamDetailResponse:
     if actor.role and actor.role.name != ROLE_ADMIN:
-        if payload.supervisor_id is not None or payload.is_active is not None:
+        if "supervisor_id" in payload.model_fields_set or "is_active" in payload.model_fields_set:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only Administrators may reassign team supervisors or deactivate teams",

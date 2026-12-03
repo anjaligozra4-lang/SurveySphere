@@ -4,12 +4,13 @@ import uuid
 
 from fastapi import HTTPException, status
 import numpy as np
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.permissions import ROLE_ADMIN, ROLE_SUPERVISOR
 from app.models.quality import QualityFlag, ResponseReview
-from app.models.response import SurveyResponse
+from app.models.response import ResponseAnswer, SurveyResponse
 from app.models.survey import Question, SurveyAssignment, SurveyLocation
 from app.models.task import Task, TaskHistory
 from app.models.team import Team
@@ -198,8 +199,8 @@ def run_isolation_forest_check(
 
 
 async def evaluate_response_quality(db: AsyncSession, response: SurveyResponse) -> None:
-    # Clear existing flags before re-evaluating (e.g. after correction resubmission)
-    response.quality_flags.clear()
+    # Clear existing flags via explicit async delete instead of touching unloaded relationship
+    await db.execute(delete(QualityFlag).where(QualityFlag.response_id == response.id))
     await db.flush()
 
     questions = list(
@@ -207,18 +208,26 @@ async def evaluate_response_quality(db: AsyncSession, response: SurveyResponse) 
     )
     q_by_id = {q.id: q for q in questions}
 
+    answers = list(
+        (
+            await db.scalars(
+                select(ResponseAnswer).where(ResponseAnswer.response_id == response.id)
+            )
+        ).all()
+    )
+
     answered_ids = {
         a.question_id
-        for a in response.answers
+        for a in answers
         if a.answer_text not in (None, "") or a.answer_numeric is not None or a.answer_json is not None
     }
     missing_req = sum(
         1 for q in questions if q.is_required and not q.conditions and q.id not in answered_ids
     )
 
-    answer_texts = [a.answer_text for a in response.answers if a.answer_text is not None]
+    answer_texts = [a.answer_text for a in answers if a.answer_text is not None]
     numeric_checks: list[tuple[str, float, dict]] = []
-    for a in response.answers:
+    for a in answers:
         q = q_by_id.get(a.question_id)
         if q and a.answer_numeric is not None and q.validation_rules_json:
             numeric_checks.append((q.text, a.answer_numeric, q.validation_rules_json))
@@ -304,6 +313,7 @@ async def evaluate_response_quality(db: AsyncSession, response: SurveyResponse) 
         (
             await db.scalars(
                 select(SurveyResponse)
+                .options(selectinload(SurveyResponse.answers))
                 .where(
                     SurveyResponse.survey_version_id == response.survey_version_id,
                     SurveyResponse.id != response.id,
@@ -402,6 +412,9 @@ async def review_survey_response(
         if decision == "approved":
             task.status = "completed"
             task.completed_at = datetime.now(timezone.utc)
+            from app.services.tracking_service import stop_active_sessions_for_task
+
+            await stop_active_sessions_for_task(db, task_id=task.id, actor_id=reviewer.id)
         elif decision in ("rejected", "correction_requested"):
             task.status = "rejected"
         db.add(
@@ -437,5 +450,18 @@ async def review_survey_response(
         link_url="/worker/submissions",
     )
     await db.commit()
-    await db.refresh(resp)
-    return resp
+    reloaded = await db.scalar(
+        select(SurveyResponse)
+        .options(
+            selectinload(SurveyResponse.task),
+            selectinload(SurveyResponse.worker),
+            selectinload(SurveyResponse.answers),
+            selectinload(SurveyResponse.attachments),
+            selectinload(SurveyResponse.quality_flags),
+            selectinload(SurveyResponse.reviews).selectinload(ResponseReview.reviewer),
+        )
+        .execution_options(populate_existing=True)
+        .where(SurveyResponse.id == resp.id)
+    )
+    assert reloaded is not None
+    return reloaded

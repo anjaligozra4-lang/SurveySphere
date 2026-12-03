@@ -174,20 +174,36 @@ async def update_team(
     ip_address: str | None,
 ) -> TeamDetailResponse:
     team = await get_team_for_actor(db, team_id, actor)
-    if payload.name is not None:
+    changed_fields: dict[str, str | bool | None] = {}
+
+    if "name" in payload.model_fields_set and payload.name is not None:
+        cleaned_name = payload.name.strip()
         dup = await db.scalar(
-            select(Team).where(Team.name == payload.name.strip(), Team.id != team.id)
+            select(Team).where(Team.name == cleaned_name, Team.id != team.id)
         )
         if dup is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Team name already exists")
-        team.name = payload.name.strip()
-    if payload.description is not None:
-        team.description = payload.description.strip() or None
-    if payload.supervisor_id is not None:
-        await _validate_supervisor(db, payload.supervisor_id)
-        team.supervisor_id = payload.supervisor_id
-    if payload.is_active is not None:
+        team.name = cleaned_name
+        changed_fields["name"] = cleaned_name
+
+    if "description" in payload.model_fields_set:
+        team.description = payload.description.strip() if payload.description else None
+        changed_fields["description"] = team.description
+
+    if "supervisor_id" in payload.model_fields_set:
+        if payload.supervisor_id is None:
+            team.supervisor_id = None
+            team.supervisor = None
+            changed_fields["supervisor_id"] = None
+        else:
+            sup = await _validate_supervisor(db, payload.supervisor_id)
+            team.supervisor_id = sup.id
+            team.supervisor = sup
+            changed_fields["supervisor_id"] = str(sup.id)
+
+    if "is_active" in payload.model_fields_set and payload.is_active is not None:
         team.is_active = payload.is_active
+        changed_fields["is_active"] = payload.is_active
 
     await record_audit_log(
         db,
@@ -195,9 +211,11 @@ async def update_team(
         action="teams.updated",
         resource_type="team",
         resource_id=str(team.id),
+        metadata=changed_fields or None,
         ip_address=ip_address,
     )
     await db.commit()
+    await db.refresh(team, ["supervisor"])
     return await get_team_detail(db, team_id=team.id, actor=actor)
 
 

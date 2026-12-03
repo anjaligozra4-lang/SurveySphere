@@ -60,14 +60,23 @@ class CategoryResponse(BaseModel):
 
 class SurveyLocationInput(BaseModel):
     name: str = Field(min_length=2, max_length=200)
+    area_name: str | None = Field(default=None, max_length=200)
+    state: str = Field(default="Punjab", min_length=2, max_length=100)
+    district: str | None = Field(default=None, max_length=120)
+    constituency: str | None = Field(default=None, max_length=150)
+    village: str | None = Field(default=None, max_length=150)
+    ward: str | None = Field(default=None, max_length=100)
     address: str | None = None
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
     radius_meters: int = Field(default=500, ge=50, le=100000)
+    assigned_team_id: uuid.UUID | None = None
+    assigned_worker_id: uuid.UUID | None = None
 
 
 class SurveyLocationResponse(SurveyLocationInput):
     id: uuid.UUID
+    is_active: bool = True
 
 
 class QuestionOptionInput(BaseModel):

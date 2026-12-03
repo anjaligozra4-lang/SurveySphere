@@ -85,9 +85,22 @@ async def compute_admin_analytics(db: AsyncSession) -> dict:
 
     # Survey completion rates
     surveys = list((await db.scalars(select(Survey).where(Survey.deleted_at.is_(None)))).all())
+    survey_ids = [s.id for s in surveys]
+    versions_by_survey: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+    if survey_ids:
+        version_rows = (
+            await db.execute(
+                select(SurveyVersion.id, SurveyVersion.survey_id).where(
+                    SurveyVersion.survey_id.in_(survey_ids)
+                )
+            )
+        ).all()
+        for ver_id, srv_id in version_rows:
+            versions_by_survey[srv_id].add(ver_id)
+
     survey_rates = []
     for s in surveys:
-        ver_ids = [v.id for v in s.versions]
+        ver_ids = versions_by_survey.get(s.id, set())
         cnt = sum(1 for r in responses if r.survey_version_id in ver_ids)
         target = s.response_target or 0
         pct = round(min(100.0, (cnt / target) * 100.0), 1) if target > 0 else None
@@ -133,15 +146,24 @@ async def compute_supervisor_analytics(db: AsyncSession, supervisor_id: uuid.UUI
     team_ids = list(
         (await db.scalars(select(Team.id).where(Team.supervisor_id == supervisor_id))).all()
     )
-    assigned_surveys = int(
+    direct_survey_ids = set(
         (
-            await db.scalar(
-                select(func.count(SurveyAssignment.id)).where(
+            await db.scalars(
+                select(SurveyAssignment.survey_id).where(
                     SurveyAssignment.supervisor_id == supervisor_id
                 )
             )
-        )
-        or 0
+        ).all()
+    )
+    created_survey_ids = set(
+        (
+            await db.scalars(
+                select(Survey.id).where(
+                    Survey.created_by == supervisor_id,
+                    Survey.deleted_at.is_(None),
+                )
+            )
+        ).all()
     )
     worker_ids = set(
         (
@@ -163,6 +185,22 @@ async def compute_supervisor_analytics(db: AsyncSession, supervisor_id: uuid.UUI
                 )
             )
         ).all()
+    )
+    authorized_survey_ids = direct_survey_ids | created_survey_ids | {t.survey_id for t in tasks}
+    assigned_surveys = (
+        int(
+            (
+                await db.scalar(
+                    select(func.count(Survey.id)).where(
+                        Survey.id.in_(authorized_survey_ids),
+                        Survey.deleted_at.is_(None),
+                    )
+                )
+            )
+            or 0
+        )
+        if authorized_survey_ids
+        else 0
     )
     now = datetime.now(timezone.utc)
     completed_tasks = sum(1 for t in tasks if t.status == "completed")

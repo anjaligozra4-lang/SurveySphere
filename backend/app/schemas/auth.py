@@ -1,14 +1,16 @@
 from datetime import datetime
 import uuid
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.schemas.common import AppEmail
 
 
 class UserSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    email: EmailStr
+    email: AppEmail
     full_name: str
     phone: str | None = None
     avatar_url: str | None = None
@@ -20,7 +22,7 @@ class UserSummary(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    email: AppEmail
     password: str = Field(min_length=1, max_length=200)
     remember_me: bool = False
 
@@ -42,7 +44,7 @@ class LogoutRequest(BaseModel):
 
 
 class ForgotPasswordRequest(BaseModel):
-    email: EmailStr
+    email: AppEmail
 
 
 class ResetPasswordRequest(BaseModel):

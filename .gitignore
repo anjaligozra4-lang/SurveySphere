@@ -26,9 +26,12 @@ playwright-report/
 test-results/
 blob-report/
 
-# Uploads & generated local artifacts
+# Uploads, dumps & generated local artifacts
 backend/storage/
 backend/uploads/
+backups/
+*.dump
+*.backup_*
 *.db
 *.sqlite3
 

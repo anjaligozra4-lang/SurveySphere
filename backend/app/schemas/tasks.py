@@ -98,3 +98,7 @@ class WorkerRecommendation(BaseModel):
     distance_km: float | None = None
     score: float
     reasons: list[str]
+
+
+class TaskAssignmentPermissionsResponse(BaseModel):
+    can_assign_tasks: bool

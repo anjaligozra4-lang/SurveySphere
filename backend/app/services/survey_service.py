@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -19,6 +19,8 @@ from app.models.survey import (
     SurveySection,
     SurveyVersion,
 )
+from app.models.task import Task
+from app.models.team import Team
 from app.models.user import User
 from app.schemas.surveys import (
     CategoryCreateRequest,
@@ -183,10 +185,19 @@ def _serialize_summary(s: Survey) -> SurveySummary:
             SurveyLocationResponse(
                 id=loc.id,
                 name=loc.name,
+                area_name=loc.area_name,
+                state=loc.state,
+                district=loc.district,
+                constituency=loc.constituency,
+                village=loc.village,
+                ward=loc.ward,
                 address=loc.address,
                 latitude=loc.latitude,
                 longitude=loc.longitude,
                 radius_meters=loc.radius_meters,
+                assigned_team_id=loc.assigned_team_id,
+                assigned_worker_id=loc.assigned_worker_id,
+                is_active=loc.is_active,
             )
             for loc in s.locations
         ],
@@ -227,6 +238,19 @@ async def create_category(
     return CategoryResponse(id=cat.id, name=cat.name, description=cat.description, is_active=cat.is_active)
 
 
+async def get_supervisor_task_survey_ids(
+    db: AsyncSession, supervisor_id: uuid.UUID
+) -> set[uuid.UUID]:
+    """Return survey IDs linked via tasks for teams this supervisor leads or assigned directly."""
+    team_ids = list(
+        (await db.scalars(select(Team.id).where(Team.supervisor_id == supervisor_id))).all()
+    )
+    filters = [Task.assigned_by_id == supervisor_id]
+    if team_ids:
+        filters.append(Task.team_id.in_(team_ids))
+    return set((await db.scalars(select(Task.survey_id).where(or_(*filters)))).all())
+
+
 async def list_surveys(db: AsyncSession, *, actor: User, status_filter: str | None = None) -> list[SurveySummary]:
     stmt = (
         select(Survey)
@@ -244,10 +268,13 @@ async def list_surveys(db: AsyncSession, *, actor: User, status_filter: str | No
 
     role = actor.role.name if actor.role else ""
     if role == ROLE_SUPERVISOR:
+        task_survey_ids = await get_supervisor_task_survey_ids(db, actor.id)
         surveys = [
             s
             for s in surveys
-            if s.created_by == actor.id or any(a.supervisor_id == actor.id for a in s.assignments)
+            if s.created_by == actor.id
+            or s.id in task_survey_ids
+            or any(a.supervisor_id == actor.id for a in s.assignments)
         ]
     return [_serialize_summary(s) for s in surveys]
 
@@ -256,10 +283,13 @@ async def get_survey_detail(db: AsyncSession, *, survey_id: uuid.UUID, actor: Us
     survey = await _load_survey(db, survey_id)
     role = actor.role.name if actor.role else ""
     if role == ROLE_SUPERVISOR:
-        if survey.created_by != actor.id and not any(
+        has_direct_access = survey.created_by == actor.id or any(
             a.supervisor_id == actor.id for a in survey.assignments
-        ):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Survey access denied")
+        )
+        if not has_direct_access:
+            task_survey_ids = await get_supervisor_task_survey_ids(db, actor.id)
+            if survey.id not in task_survey_ids:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Survey access denied")
 
     summary = _serialize_summary(survey)
     versions = [_serialize_version(v) for v in sorted(survey.versions, key=lambda x: x.version_number, reverse=True)]
@@ -301,10 +331,18 @@ async def create_survey(
             SurveyLocation(
                 survey_id=survey.id,
                 name=loc.name,
+                area_name=loc.area_name,
+                state=loc.state,
+                district=loc.district,
+                constituency=loc.constituency,
+                village=loc.village,
+                ward=loc.ward,
                 address=loc.address,
                 latitude=loc.latitude,
                 longitude=loc.longitude,
                 radius_meters=loc.radius_meters,
+                assigned_team_id=loc.assigned_team_id,
+                assigned_worker_id=loc.assigned_worker_id,
             )
         )
 
@@ -366,10 +404,18 @@ async def update_survey(
                 SurveyLocation(
                     survey_id=survey.id,
                     name=loc.name,
+                    area_name=loc.area_name,
+                    state=loc.state,
+                    district=loc.district,
+                    constituency=loc.constituency,
+                    village=loc.village,
+                    ward=loc.ward,
                     address=loc.address,
                     latitude=loc.latitude,
                     longitude=loc.longitude,
                     radius_meters=loc.radius_meters,
+                    assigned_team_id=loc.assigned_team_id,
+                    assigned_worker_id=loc.assigned_worker_id,
                 )
             )
 

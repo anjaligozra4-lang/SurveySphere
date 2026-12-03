@@ -116,6 +116,10 @@ export async function apiFetch<T>(
       const errBody = await response.json();
       if (typeof errBody?.detail === 'string') {
         detail = errBody.detail;
+      } else if (Array.isArray(errBody?.detail) && errBody.detail.length > 0) {
+        detail = errBody.detail
+          .map((item: { msg?: string }) => item?.msg || 'Validation error')
+          .join('. ');
       }
     } catch {
       // ignore non-json error response

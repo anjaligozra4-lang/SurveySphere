@@ -5,9 +5,11 @@ import uuid
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR
+from app.models.quality import ResponseReview
 from app.models.response import Attachment, ResponseAnswer, SurveyResponse
 from app.models.survey import Question, SurveyAssignment, SurveyVersion
 from app.models.task import Task, TaskHistory
@@ -113,26 +115,85 @@ def serialize_response(resp: SurveyResponse) -> SurveyResponseOut:
     )
 
 
+def _response_load_options():
+    return (
+        selectinload(SurveyResponse.task),
+        selectinload(SurveyResponse.worker),
+        selectinload(SurveyResponse.answers),
+        selectinload(SurveyResponse.attachments),
+        selectinload(SurveyResponse.quality_flags),
+        selectinload(SurveyResponse.reviews).selectinload(ResponseReview.reviewer),
+    )
+
+
+async def _fetch_response_by_id(
+    db: AsyncSession,
+    response_id: uuid.UUID,
+    *,
+    populate_existing: bool = False,
+) -> SurveyResponse | None:
+    stmt = (
+        select(SurveyResponse)
+        .options(*_response_load_options())
+        .where(SurveyResponse.id == response_id)
+    )
+    if populate_existing:
+        stmt = stmt.execution_options(populate_existing=True)
+    return await db.scalar(stmt)
+
+
 async def _upsert_answers(
     db: AsyncSession, response: SurveyResponse, answers: list[AnswerInput]
 ) -> None:
-    existing_map = {a.question_id: a for a in response.answers}
+    if not answers:
+        return
+
+    submitted_q_ids = {item.question_id for item in answers}
+    valid_q_ids = set(
+        (
+            await db.scalars(
+                select(Question.id).where(
+                    Question.version_id == response.survey_version_id,
+                    Question.id.in_(submitted_q_ids),
+                )
+            )
+        ).all()
+    )
+    invalid_q_ids = submitted_q_ids - valid_q_ids
+    if invalid_q_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="One or more question IDs are invalid for this survey version",
+        )
+
+    existing_rows = list(
+        (
+            await db.scalars(
+                select(ResponseAnswer).where(
+                    ResponseAnswer.response_id == response.id,
+                    ResponseAnswer.question_id.in_(submitted_q_ids),
+                )
+            )
+        ).all()
+    )
+    existing_map = {row.question_id: row for row in existing_rows}
+
     for item in answers:
-        if item.question_id in existing_map:
-            row = existing_map[item.question_id]
+        row = existing_map.get(item.question_id)
+        if row is not None:
             row.answer_text = item.answer_text
             row.answer_numeric = item.answer_numeric
             row.answer_json = item.answer_json
         else:
-            db.add(
-                ResponseAnswer(
-                    response_id=response.id,
-                    question_id=item.question_id,
-                    answer_text=item.answer_text,
-                    answer_numeric=item.answer_numeric,
-                    answer_json=item.answer_json,
-                )
+            row = ResponseAnswer(
+                response_id=response.id,
+                question_id=item.question_id,
+                answer_text=item.answer_text,
+                answer_numeric=item.answer_numeric,
+                answer_json=item.answer_json,
             )
+            db.add(row)
+            existing_map[item.question_id] = row
 
 
 async def _validate_required_answers(
@@ -161,7 +222,9 @@ async def save_response_draft(
     worker: User,
 ) -> SurveyResponseOut:
     existing_by_key = await db.scalar(
-        select(SurveyResponse).where(SurveyResponse.idempotency_key == payload.idempotency_key)
+        select(SurveyResponse)
+        .options(*_response_load_options())
+        .where(SurveyResponse.idempotency_key == payload.idempotency_key)
     )
     if existing_by_key is not None:
         if existing_by_key.worker_id != worker.id:
@@ -171,10 +234,14 @@ async def save_response_draft(
         existing_by_key.gps_latitude = payload.gps_latitude
         existing_by_key.gps_longitude = payload.gps_longitude
         existing_by_key.gps_accuracy_meters = payload.gps_accuracy_meters
+        existing_by_key.is_offline_sync = payload.is_offline_sync
         await _upsert_answers(db, existing_by_key, payload.answers)
         await db.commit()
-        await db.refresh(existing_by_key)
-        return serialize_response(existing_by_key)
+        reloaded = await _fetch_response_by_id(
+            db, existing_by_key.id, populate_existing=True
+        )
+        assert reloaded is not None
+        return serialize_response(reloaded)
 
     task = await db.scalar(select(Task).where(Task.id == payload.task_id))
     if task is None or task.assigned_to_id != worker.id:
@@ -199,8 +266,9 @@ async def save_response_draft(
     await db.flush()
     await _upsert_answers(db, resp, payload.answers)
     await db.commit()
-    await db.refresh(resp)
-    return serialize_response(resp)
+    reloaded = await _fetch_response_by_id(db, resp.id, populate_existing=True)
+    assert reloaded is not None
+    return serialize_response(reloaded)
 
 
 async def submit_response(
@@ -211,7 +279,7 @@ async def submit_response(
     worker: User,
     ip_address: str | None,
 ) -> SurveyResponseOut:
-    resp = await db.scalar(select(SurveyResponse).where(SurveyResponse.id == response_id))
+    resp = await _fetch_response_by_id(db, response_id)
     if resp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
     if resp.worker_id != worker.id:
@@ -221,7 +289,9 @@ async def submit_response(
 
     await _upsert_answers(db, resp, payload.answers)
     await db.flush()
-    await db.refresh(resp)
+    reloaded_resp = await _fetch_response_by_id(db, resp.id, populate_existing=True)
+    assert reloaded_resp is not None
+    resp = reloaded_resp
 
     combined_answers = [
         AnswerInput(
@@ -276,8 +346,9 @@ async def submit_response(
         ip_address=ip_address,
     )
     await db.commit()
-    await db.refresh(resp)
-    return serialize_response(resp)
+    final_resp = await _fetch_response_by_id(db, resp.id, populate_existing=True)
+    assert final_resp is not None
+    return serialize_response(final_resp)
 
 
 async def list_responses(
@@ -287,7 +358,11 @@ async def list_responses(
     status_filter: str | None = None,
     task_id: uuid.UUID | None = None,
 ) -> list[SurveyResponseOut]:
-    stmt = select(SurveyResponse).order_by(SurveyResponse.created_at.desc())
+    stmt = (
+        select(SurveyResponse)
+        .options(*_response_load_options())
+        .order_by(SurveyResponse.created_at.desc())
+    )
     if status_filter:
         stmt = stmt.where(SurveyResponse.status == status_filter)
     if task_id:
@@ -329,12 +404,32 @@ async def list_responses(
 async def get_response_detail(
     db: AsyncSession, *, response_id: uuid.UUID, actor: User
 ) -> SurveyResponseOut:
-    resp = await db.scalar(select(SurveyResponse).where(SurveyResponse.id == response_id))
+    resp = await _fetch_response_by_id(db, response_id)
     if resp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
     role = actor.role.name if actor.role else ""
     if role == ROLE_FIELD_WORKER and resp.worker_id != actor.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
+    if role == ROLE_SUPERVISOR:
+        team_ids = set(
+            (await db.scalars(select(Team.id).where(Team.supervisor_id == actor.id))).all()
+        )
+        survey_ids = set(
+            (
+                await db.scalars(
+                    select(SurveyAssignment.survey_id).where(
+                        SurveyAssignment.supervisor_id == actor.id
+                    )
+                )
+            ).all()
+        )
+        task = resp.task or await db.scalar(select(Task).where(Task.id == resp.task_id))
+        if task is None or (
+            task.team_id not in team_ids
+            and task.survey_id not in survey_ids
+            and task.assigned_by_id != actor.id
+        ):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
     return serialize_response(resp)
 
 
@@ -466,7 +561,9 @@ async def sync_offline_batch(
         await db.flush()
         await _upsert_answers(db, resp, item.answers)
         await db.flush()
-        await db.refresh(resp)
+        reloaded = await _fetch_response_by_id(db, resp.id, populate_existing=True)
+        assert reloaded is not None
+        resp = reloaded
         await evaluate_response_quality(db, resp)
 
         if task.status in {"assigned", "accepted", "in_progress", "rejected"}:

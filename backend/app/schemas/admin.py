@@ -27,7 +27,9 @@ class SystemSettingsPayload(BaseModel):
     location_history_retention_days: int = Field(default=90, ge=7, le=3650)
     audit_log_retention_days: int = Field(default=365, ge=30, le=3650)
     allow_supervisor_team_edits: bool = True
+    allow_supervisor_task_assignment: bool = False
     default_geofence_radius_meters: int = Field(default=500, ge=50, le=50000)
+    geofence_accuracy_threshold_meters: int = Field(default=100, ge=10, le=2000)
     notification_digest_enabled: bool = True
     require_gps_for_field_surveys: bool = False
 
@@ -39,9 +41,12 @@ class AdminOverviewResponse(BaseModel):
     supervisors_count: int
     field_workers_count: int
     active_teams_count: int
+    live_workers_count: int = 0
     total_surveys: int
     active_surveys: int
     total_tasks: int
+    pending_tasks: int = 0
+    completed_tasks: int = 0
     overdue_tasks: int
     total_responses: int
     flagged_responses: int

@@ -9,10 +9,22 @@ interface SystemSettingsPayload {
   location_history_retention_days: number;
   audit_log_retention_days: number;
   allow_supervisor_team_edits: boolean;
+  allow_supervisor_task_assignment: boolean;
   default_geofence_radius_meters: number;
   notification_digest_enabled: boolean;
   require_gps_for_field_surveys: boolean;
 }
+
+const DEFAULT_SETTINGS: SystemSettingsPayload = {
+  location_update_interval_seconds: 20,
+  location_history_retention_days: 90,
+  audit_log_retention_days: 365,
+  allow_supervisor_team_edits: true,
+  allow_supervisor_task_assignment: false,
+  default_geofence_radius_meters: 500,
+  notification_digest_enabled: true,
+  require_gps_for_field_surveys: false,
+};
 
 export default function AdminSettingsPage() {
   const { data } = useQuery({
@@ -20,19 +32,11 @@ export default function AdminSettingsPage() {
     queryFn: () => apiFetch<SystemSettingsPayload>('/admin/settings'),
   });
 
-  const [form, setForm] = useState<SystemSettingsPayload>({
-    location_update_interval_seconds: 20,
-    location_history_retention_days: 90,
-    audit_log_retention_days: 365,
-    allow_supervisor_team_edits: true,
-    default_geofence_radius_meters: 500,
-    notification_digest_enabled: true,
-    require_gps_for_field_surveys: false,
-  });
+  const [form, setForm] = useState<SystemSettingsPayload>(DEFAULT_SETTINGS);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (data) setForm(data);
+    if (data) setForm({ ...DEFAULT_SETTINGS, ...data });
   }, [data]);
 
   const saveMutation = useMutation({
@@ -125,6 +129,17 @@ export default function AdminSettingsPage() {
               className="h-4 w-4 accent-[#B9F12F]"
             />
             Allow supervisor team edits
+          </label>
+          <label className="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={form.allow_supervisor_task_assignment}
+              onChange={(e) =>
+                setForm({ ...form, allow_supervisor_task_assignment: e.target.checked })
+              }
+              className="h-4 w-4 accent-[#B9F12F]"
+            />
+            Allow supervisors to assign field tasks
           </label>
           <label className="inline-flex items-center gap-2">
             <input

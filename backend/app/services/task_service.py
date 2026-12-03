@@ -8,12 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR
+from app.models.audit import SystemSetting
 from app.models.survey import Survey, SurveyAssignment, SurveyLocation, SurveyVersion
 from app.models.task import Task, TaskHistory
 from app.models.team import Team, TeamMember
 from app.models.user import User
 from app.schemas.tasks import (
     TaskAssignRequest,
+    TaskAssignmentPermissionsResponse,
     TaskCreateRequest,
     TaskDetailResponse,
     TaskHistoryItem,
@@ -95,11 +97,51 @@ def _serialize_task(task: Task) -> TaskSummary:
     )
 
 
+async def is_supervisor_task_assignment_allowed(db: AsyncSession) -> bool:
+    """Return True only when an administrator explicitly allows supervisors to assign tasks."""
+    setting = await db.scalar(
+        select(SystemSetting).where(SystemSetting.key == "organization_defaults")
+    )
+    if setting is None or not isinstance(setting.value_json, dict):
+        return False
+    return bool(setting.value_json.get("allow_supervisor_task_assignment", False))
+
+
+async def get_task_permissions(
+    db: AsyncSession, *, actor: User
+) -> TaskAssignmentPermissionsResponse:
+    role = actor.role.name if actor.role else ""
+    if role == ROLE_ADMIN:
+        return TaskAssignmentPermissionsResponse(can_assign_tasks=True)
+    if role == ROLE_SUPERVISOR:
+        return TaskAssignmentPermissionsResponse(
+            can_assign_tasks=await is_supervisor_task_assignment_allowed(db)
+        )
+    return TaskAssignmentPermissionsResponse(can_assign_tasks=False)
+
+
+async def _validate_active_worker(db: AsyncSession, worker_id: uuid.UUID) -> User:
+    worker = await db.scalar(
+        select(User).where(
+            User.id == worker_id,
+            User.deleted_at.is_(None),
+            User.is_active.is_(True),
+        )
+    )
+    if worker is None or worker.role is None or worker.role.name != ROLE_FIELD_WORKER:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Assignee must be an active Field Worker",
+        )
+    return worker
+
+
 async def _load_task(db: AsyncSession, task_id: uuid.UUID) -> Task:
     task = await db.scalar(
         select(Task)
         .where(Task.id == task_id)
         .options(selectinload(Task.history))
+        .execution_options(populate_existing=True)
     )
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
@@ -228,6 +270,14 @@ async def create_task(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You can only create tasks for surveys assigned to you",
             )
+        if payload.assigned_to_id is not None and not await is_supervisor_task_assignment_allowed(db):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Supervisors are not permitted to assign tasks unless enabled by an administrator",
+            )
+
+    if payload.assigned_to_id is not None:
+        await _validate_active_worker(db, payload.assigned_to_id)
 
     initial_status = "assigned" if payload.assigned_to_id else "pending"
     task = Task(
@@ -301,26 +351,40 @@ async def assign_task(
     actor: User,
     ip_address: str | None,
 ) -> TaskDetailResponse:
+    role = actor.role.name if actor.role else ""
+    if role == ROLE_SUPERVISOR and not await is_supervisor_task_assignment_allowed(db):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Supervisors are not permitted to assign tasks unless enabled by an administrator",
+        )
+    if role not in {ROLE_ADMIN, ROLE_SUPERVISOR}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Task assignment requires administrator or permitted supervisor privileges",
+        )
+
     task = await _load_task(db, task_id)
     await _authorize_task_scope(db, task, actor)
 
+    if task.status in {"completed", "cancelled"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Completed or cancelled tasks cannot be assigned or reassigned",
+        )
+    if payload.team_id is None and payload.assigned_to_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select an active field worker or team to update task assignment",
+        )
+
     prev_status = task.status
+    prev_assigned_to_id = task.assigned_to_id
     if payload.team_id is not None:
         task.team_id = payload.team_id
     if payload.assigned_to_id is not None:
-        worker = await db.scalar(
-            select(User).where(
-                User.id == payload.assigned_to_id,
-                User.deleted_at.is_(None),
-                User.is_active.is_(True),
-            )
-        )
-        if worker is None or worker.role is None or worker.role.name != ROLE_FIELD_WORKER:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Assignee must be an active Field Worker",
-            )
+        worker = await _validate_active_worker(db, payload.assigned_to_id)
         task.assigned_to_id = worker.id
+        task.assigned_to = worker
         if task.status in {"pending", "rejected"}:
             task.status = "assigned"
 
@@ -342,6 +406,15 @@ async def assign_task(
         metadata={"assigned_to_id": str(payload.assigned_to_id) if payload.assigned_to_id else None},
         ip_address=ip_address,
     )
+    if payload.assigned_to_id is not None and task.assigned_to_id != prev_assigned_to_id:
+        await create_notification(
+            db,
+            user_id=task.assigned_to_id,
+            notif_type="task_assigned",
+            title="New Task Assigned",
+            body=f"You have been assigned: {task.title}",
+            link_url="/worker/tasks",
+        )
     await db.commit()
     return await get_task_detail(db, task_id=task.id, actor=actor)
 
@@ -364,6 +437,10 @@ async def change_task_status(
     task.status = new_status
     if new_status == "completed":
         task.completed_at = datetime.now(timezone.utc)
+    if new_status in {"completed", "cancelled"}:
+        from app.services.tracking_service import stop_active_sessions_for_task
+
+        await stop_active_sessions_for_task(db, task_id=task.id, actor_id=actor.id)
 
     db.add(
         TaskHistory(

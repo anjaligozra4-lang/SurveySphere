@@ -1,15 +1,28 @@
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { z } from 'zod';
-import { Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react';
+import {
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
+  Mail,
+  MapPin,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { BrandMark } from '@/components/BrandMark';
-import { roleHomePath, useAuth } from '@/context/AuthContext';
 import { ApiError } from '@/api/client';
+import { BrandMark } from '@/components/BrandMark';
+import { ThermalBackdrop } from '@/components/ThermalBackdrop';
+import { ThemeQuickToggle } from '@/components/ThemeSwitcher';
+import { roleHomePath, useAuth } from '@/context/AuthContext';
 
 const loginSchema = z.object({
-  email: z.string().email('Please enter a valid email address'),
+  email: z.string().trim().email('Please enter a valid email address'),
   password: z.string().min(1, 'Password is required'),
   rememberMe: z.boolean(),
 });
@@ -19,8 +32,10 @@ type LoginFormValues = z.infer<typeof loginSchema>;
 export default function LoginPage() {
   const { login } = useAuth();
   const navigate = useNavigate();
+  const reduced = useReducedMotion();
   const [showPassword, setShowPassword] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [authenticated, setAuthenticated] = useState(false);
 
   const {
     register,
@@ -34,7 +49,8 @@ export default function LoginPage() {
   const onSubmit = async (values: LoginFormValues) => {
     setServerError(null);
     try {
-      const user = await login(values.email, values.password, values.rememberMe);
+      const user = await login(values.email.trim(), values.password, values.rememberMe);
+      setAuthenticated(true);
       navigate(roleHomePath(user.role), { replace: true });
     } catch (err) {
       setServerError(
@@ -44,108 +60,225 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#F2F0E9] text-[#0B3048] flex flex-col justify-center items-center p-6">
-      <div className="w-full max-w-md rounded-2xl bg-[#0B3048] text-[#F2F0E9] p-8 shadow-xl border border-[#0B3048]/15">
-        <div className="flex items-center justify-between">
-          <Link to="/">
-            <BrandMark />
-          </Link>
-          <span className="text-xs font-medium text-[#B9F12F]">Secure Sign In</span>
+    <div className="relative min-h-screen flex items-center justify-center p-4 sm:p-6 lg:p-10 text-[#FAF7F2]">
+      <ThermalBackdrop intensity="cinematic" />
+
+      <motion.div
+        initial={reduced ? false : { opacity: 0, y: 12 }}
+        animate={{ opacity: authenticated ? 0.85 : 1, y: 0 }}
+        transition={{ duration: reduced ? 0 : 0.35, ease: [0.22, 1, 0.36, 1] }}
+        className="w-full max-w-5xl grid lg:grid-cols-12 rounded-3xl overflow-hidden border border-white/15 bg-[#0D131E]/78 backdrop-blur-2xl shadow-2xl"
+      >
+        {/* Left Atmospheric Product Narrative (desktop split) */}
+        <div className="hidden lg:flex lg:col-span-5 flex-col justify-between p-8 border-r border-white/10 bg-gradient-to-b from-white/[0.04] to-transparent">
+          <div>
+            <Link to="/">
+              <BrandMark />
+            </Link>
+            <p className="mt-8 font-mono text-[11px] uppercase tracking-[0.2em] text-[#2CB8B3]">
+              Unified Operations Portal
+            </p>
+            <h2 className="mt-3 font-display text-2xl font-bold leading-snug text-[#FAF7F2]">
+              Field intelligence, consent-gated telemetry, and verified survey data.
+            </h2>
+            <p className="mt-3 text-sm text-[#FAF7F2]/70 leading-relaxed">
+              Coordinate dynamic questionnaires, regional workforce zones, and explainable quality
+              audits across desktop and mobile teams.
+            </p>
+          </div>
+
+          <div className="space-y-3 text-xs">
+            {[
+              {
+                icon: <ShieldCheck className="h-4 w-4 text-[#2CB8B3]" />,
+                title: 'Role-Isolated Access',
+                desc: 'Dedicated Admin, Supervisor, and Field Worker portals with strict RBAC.',
+              },
+              {
+                icon: <MapPin className="h-4 w-4 text-[#E59E52]" />,
+                title: 'Consent-First Location',
+                desc: 'Live GPS telemetry operates strictly during active authorized work sessions.',
+              },
+              {
+                icon: <Sparkles className="h-4 w-4 text-[#9586CA]" />,
+                title: 'Offline-Ready Collection',
+                desc: 'IndexedDB sync queue protects field submissions in low-connectivity zones.',
+              },
+            ].map((item) => (
+              <div
+                key={item.title}
+                className="rounded-xl border border-white/10 bg-white/[0.04] p-3.5 flex items-start gap-3"
+              >
+                <div className="mt-0.5 shrink-0">{item.icon}</div>
+                <div>
+                  <div className="font-semibold text-[#FAF7F2]">{item.title}</div>
+                  <div className="text-[#FAF7F2]/65 mt-0.5">{item.desc}</div>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
 
-        <h1 className="mt-6 text-2xl font-bold">Welcome back</h1>
-        <p className="mt-1 text-sm text-[#F2F0E9]/75">
-          Sign in with your organization account to continue.
-        </p>
-
-        {serverError && (
-          <div
-            role="alert"
-            className="mt-5 rounded-lg border border-[#B9F12F]/50 bg-[#F2F0E9]/10 px-4 py-3 text-sm text-[#F2F0E9]"
-          >
-            {serverError}
-          </div>
-        )}
-
-        <form onSubmit={handleSubmit(onSubmit)} className="mt-6 space-y-4" noValidate>
-          <div>
-            <label htmlFor="email" className="block text-xs font-semibold uppercase tracking-wide mb-1.5">
-              Email Address
-            </label>
-            <div className="relative">
-              <Mail className="h-4 w-4 text-[#F2F0E9]/60 absolute left-3.5 top-3" />
-              <input
-                id="email"
-                type="email"
-                autoComplete="email"
-                placeholder="name@organization.org"
-                {...register('email')}
-                className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] pl-10 pr-3.5 py-2.5 text-sm placeholder:text-[#0B3048]/45 focus:outline-none focus:ring-2 focus:ring-[#B9F12F]"
-              />
+        {/* Right Authentication Form */}
+        <div className="lg:col-span-7 p-6 sm:p-10 flex flex-col justify-center">
+          <div className="flex items-center justify-between gap-2">
+            <div className="lg:hidden">
+              <Link to="/">
+                <BrandMark />
+              </Link>
             </div>
-            {errors.email && (
-              <p className="mt-1 text-xs text-[#B9F12F]">{errors.email.message}</p>
-            )}
+            <span className="hidden lg:inline-flex font-mono text-[11px] uppercase tracking-widest text-[#FAF7F2]/55">
+              Encrypted JWT Session
+            </span>
+            <ThemeQuickToggle onDarkNav />
           </div>
 
-          <div>
-            <label htmlFor="password" className="block text-xs font-semibold uppercase tracking-wide mb-1.5">
-              Password
-            </label>
-            <div className="relative">
-              <Lock className="h-4 w-4 text-[#F2F0E9]/60 absolute left-3.5 top-3" />
-              <input
-                id="password"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete="current-password"
-                placeholder="Enter your password"
-                {...register('password')}
-                className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] pl-10 pr-10 py-2.5 text-sm placeholder:text-[#0B3048]/45 focus:outline-none focus:ring-2 focus:ring-[#B9F12F]"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-3 top-2.5 text-[#0B3048]/70 hover:text-[#0B3048]"
+          <motion.div
+            initial={reduced ? false : { opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: reduced ? 0 : 0.28, delay: reduced ? 0 : 0.06 }}
+            className="mt-6"
+          >
+            <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#FAF7F2]">
+              Welcome back
+            </h1>
+            <p className="mt-1.5 text-sm text-[#FAF7F2]/70">
+              Sign in with your organization credentials to continue.
+            </p>
+          </motion.div>
+
+          <AnimatePresence mode="wait">
+            {serverError && (
+              <motion.div
+                key="auth-error"
+                initial={reduced ? false : { opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                transition={{ duration: 0.18 }}
+                role="alert"
+                className="mt-5 rounded-xl border border-[#E06E5B]/50 bg-[#E06E5B]/15 px-4 py-3 text-sm text-[#FAF7F2]"
               >
-                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-              </button>
+                {serverError}
+              </motion.div>
+            )}
+            {authenticated && (
+              <motion.div
+                key="auth-success"
+                initial={reduced ? false : { opacity: 0, scale: 0.98 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ duration: 0.18 }}
+                className="mt-5 rounded-xl border border-[#2CB8B3]/50 bg-[#2CB8B3]/15 px-4 py-3 text-sm text-[#FAF7F2] flex items-center gap-2"
+              >
+                <CheckCircle2 className="h-4 w-4 text-[#2CB8B3]" />
+                <span>Authenticated. Opening workspace...</span>
+              </motion.div>
+            )}
+          </AnimatePresence>
+
+          <form onSubmit={handleSubmit(onSubmit)} className="mt-6 space-y-4" noValidate>
+            <div>
+              <label
+                htmlFor="email"
+                className="block text-xs font-semibold uppercase tracking-wider text-[#FAF7F2]/80 mb-1.5"
+              >
+                Email Address
+              </label>
+              <div className="relative">
+                <Mail className="h-4 w-4 text-[#141821]/55 absolute left-3.5 top-3" />
+                <input
+                  id="email"
+                  type="email"
+                  autoComplete="email"
+                  placeholder="name@organization.org"
+                  {...register('email')}
+                  className="w-full rounded-xl bg-[#FAF7F2] text-[#141821] pl-10 pr-3.5 py-2.5 text-sm placeholder:text-[#141821]/45 border border-transparent transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-[#2CB8B3]"
+                />
+              </div>
+              {errors.email && (
+                <p className="mt-1.5 text-xs text-[#E59E52] font-medium">{errors.email.message}</p>
+              )}
             </div>
-            {errors.password && (
-              <p className="mt-1 text-xs text-[#B9F12F]">{errors.password.message}</p>
-            )}
-          </div>
 
-          <div className="flex items-center justify-between text-xs pt-1">
-            <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                {...register('rememberMe')}
-                className="h-4 w-4 rounded accent-[#B9F12F]"
-              />
-              <span>Remember me</span>
-            </label>
-            <Link to="/forgot-password" className="text-[#B9F12F] hover:underline font-medium">
-              Forgot password?
-            </Link>
-          </div>
+            <div>
+              <label
+                htmlFor="password"
+                className="block text-xs font-semibold uppercase tracking-wider text-[#FAF7F2]/80 mb-1.5"
+              >
+                Password
+              </label>
+              <div className="relative">
+                <Lock className="h-4 w-4 text-[#141821]/55 absolute left-3.5 top-3" />
+                <input
+                  id="password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  placeholder="Enter your password"
+                  {...register('password')}
+                  className="w-full rounded-xl bg-[#FAF7F2] text-[#141821] pl-10 pr-10 py-2.5 text-sm placeholder:text-[#141821]/45 border border-transparent transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-[#2CB8B3]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-3 top-2.5 text-[#141821]/65 hover:text-[#141821] transition-colors"
+                >
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.span
+                      key={showPassword ? 'eye-off' : 'eye-on'}
+                      initial={reduced ? false : { opacity: 0, scale: 0.85 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      exit={reduced ? undefined : { opacity: 0, scale: 0.85 }}
+                      transition={{ duration: 0.14 }}
+                      className="inline-flex"
+                    >
+                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </motion.span>
+                  </AnimatePresence>
+                </button>
+              </div>
+              {errors.password && (
+                <p className="mt-1.5 text-xs text-[#E59E52] font-medium">
+                  {errors.password.message}
+                </p>
+              )}
+            </div>
 
-          <button
-            type="submit"
-            disabled={isSubmitting}
-            className="w-full mt-2 inline-flex items-center justify-center gap-2 rounded-lg bg-[#B9F12F] px-4 py-2.5 text-sm font-bold text-[#0B3048] hover:opacity-95 disabled:opacity-60 transition-opacity"
-          >
-            {isSubmitting ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                <span>Signing in...</span>
-              </>
-            ) : (
-              <span>Sign In</span>
-            )}
-          </button>
-        </form>
-      </div>
+            <div className="flex items-center justify-between text-xs pt-1">
+              <label className="inline-flex items-center gap-2 cursor-pointer select-none text-[#FAF7F2]/85">
+                <input
+                  type="checkbox"
+                  {...register('rememberMe')}
+                  className="h-4 w-4 rounded accent-[#2CB8B3]"
+                />
+                <span>Remember me</span>
+              </label>
+              <Link
+                to="/forgot-password"
+                className="text-[#2CB8B3] hover:text-[#FAF7F2] transition-colors font-medium"
+              >
+                Forgot password?
+              </Link>
+            </div>
+
+            <motion.button
+              type="submit"
+              disabled={isSubmitting}
+              whileHover={reduced ? undefined : { y: -1 }}
+              whileTap={reduced ? undefined : { scale: 0.99 }}
+              className="w-full mt-2 inline-flex items-center justify-center gap-2 rounded-xl bg-[#2CB8B3] hover:bg-[#38CCC7] px-4 py-3 text-sm font-bold text-[#091318] disabled:opacity-60 transition-colors shadow-lg shadow-[#2CB8B3]/20"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Signing in...</span>
+                </>
+              ) : (
+                <span>Sign In</span>
+              )}
+            </motion.button>
+          </form>
+        </div>
+      </motion.div>
     </div>
   );
 }

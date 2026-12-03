@@ -1,156 +1,491 @@
-import { useEffect, useRef, useState } from 'react';
-import { MapPin, Navigation, Square } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  Compass,
+  Gauge,
+  MapPin,
+  Navigation,
+  Radio,
+  ShieldCheck,
+  Square,
+  WifiOff,
+} from 'lucide-react';
 import { apiFetch, ApiError } from '@/api/client';
+import type { TaskSummary } from '@/types/task';
+
+interface QueuedPing {
+  latitude: number;
+  longitude: number;
+  accuracy_meters: number | null;
+  speed_mps: number | null;
+  heading_deg: number | null;
+}
+
+interface TelemetrySample extends QueuedPing {
+  timestamp: string;
+}
+
+type GpsPermissionState = 'granted' | 'prompt' | 'denied' | 'unavailable';
+
+const MIN_PING_INTERVAL_MS = 15_000;
+const MAX_QUEUED_PINGS = 25;
 
 export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string>(taskId ?? '');
   const [consentChecked, setConsentChecked] = useState(false);
   const [showConsent, setShowConsent] = useState(false);
   const [lastPing, setLastPing] = useState<string | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetrySample | null>(null);
+  const [queuedCount, setQueuedCount] = useState(0);
+  const [gpsPerm, setGpsPerm] = useState<GpsPermissionState>(() =>
+    typeof navigator !== 'undefined' && navigator.geolocation ? 'prompt' : 'unavailable'
+  );
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const intervalRef = useRef<number | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
-  const sendCurrentPosition = async (sid: string) => {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          await apiFetch(`/tracking/sessions/${sid}/ping`, {
-            method: 'POST',
-            body: JSON.stringify({
-              latitude: pos.coords.latitude,
-              longitude: pos.coords.longitude,
-              accuracy_meters: pos.coords.accuracy,
-              speed_mps: pos.coords.speed ?? null,
-            }),
-          });
-          setLastPing(new Date().toLocaleTimeString());
-        } catch {
-          // ignore transient offline ping failure
+  const watchIdRef = useRef<number | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const lastSentAtRef = useRef<number>(0);
+  const queueRef = useRef<QueuedPing[]>([]);
+
+  const { data: workerTasks = [] } = useQuery({
+    queryKey: ['worker-tracking-tasks'],
+    queryFn: () => apiFetch<TaskSummary[]>('/tasks').catch(() => []),
+    enabled: !taskId,
+  });
+
+  const activeTasks = useMemo(
+    () =>
+      workerTasks.filter(
+        (t) => t.status !== 'completed' && t.status !== 'cancelled'
+      ),
+    [workerTasks]
+  );
+
+  useEffect(() => {
+    if (taskId) {
+      setSelectedTaskId(taskId);
+    }
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!navigator.geolocation) {
+      setGpsPerm('unavailable');
+      return;
+    }
+    if (!navigator.permissions?.query) return;
+    let active = true;
+    navigator.permissions
+      .query({ name: 'geolocation' })
+      .then((res) => {
+        if (!active) return;
+        setGpsPerm(res.state as GpsPermissionState);
+        res.onchange = () => {
+          if (active) setGpsPerm(res.state as GpsPermissionState);
+        };
+      })
+      .catch(() => {
+        // Keep fallback state when Permissions API is unsupported
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const clearWatch = useCallback(() => {
+    if (watchIdRef.current !== null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+  }, []);
+
+  const terminateLocalSession = useCallback(
+    (notice?: string) => {
+      clearWatch();
+      sessionIdRef.current = null;
+      setSessionId(null);
+      setConsentChecked(false);
+      queueRef.current = [];
+      setQueuedCount(0);
+      if (notice) setStatusNotice(notice);
+    },
+    [clearWatch]
+  );
+
+  const sendPing = useCallback(
+    async (sid: string, payload: QueuedPing, fromQueue = false): Promise<boolean> => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!fromQueue) {
+          queueRef.current = [...queueRef.current.slice(-(MAX_QUEUED_PINGS - 1)), payload];
+          setQueuedCount(queueRef.current.length);
+          setStatusNotice('Offline: GPS sample queued safely until connection returns.');
         }
-      },
-      () => setErrorMsg('GPS permission denied or unavailable.'),
-      { enableHighAccuracy: true, timeout: 10000 }
-    );
-  };
+        return false;
+      }
+
+      try {
+        await apiFetch(`/tracking/sessions/${sid}/ping`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setLastPing(new Date().toLocaleTimeString());
+        setErrorMsg(null);
+        setStatusNotice(null);
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+          terminateLocalSession(err.message);
+          return false;
+        }
+        if (!fromQueue) {
+          queueRef.current = [...queueRef.current.slice(-(MAX_QUEUED_PINGS - 1)), payload];
+          setQueuedCount(queueRef.current.length);
+          setStatusNotice('Connection interrupted: sample queued for retry.');
+        }
+        return false;
+      }
+    },
+    [terminateLocalSession]
+  );
+
+  const flushQueue = useCallback(async () => {
+    const sid = sessionIdRef.current;
+    if (!sid || queueRef.current.length === 0) return;
+    const pending = [...queueRef.current];
+    queueRef.current = [];
+    setQueuedCount(0);
+    for (let i = 0; i < pending.length; i += 1) {
+      const ok = await sendPing(sid, pending[i], true);
+      if (!ok) {
+        if (sessionIdRef.current) {
+          queueRef.current = [...pending.slice(i), ...queueRef.current].slice(
+            -MAX_QUEUED_PINGS
+          );
+          setQueuedCount(queueRef.current.length);
+        }
+        break;
+      }
+    }
+  }, [sendPing]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      void flushQueue();
+    };
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [flushQueue]);
 
   useEffect(() => {
     return () => {
-      if (intervalRef.current) window.clearInterval(intervalRef.current);
+      clearWatch();
     };
-  }, []);
+  }, [clearWatch]);
+
+  const startWatch = useCallback(
+    (sid: string) => {
+      if (!navigator.geolocation) {
+        setGpsPerm('unavailable');
+        setErrorMsg('Browser geolocation is unavailable on this device.');
+        return;
+      }
+      clearWatch();
+      lastSentAtRef.current = 0;
+
+      const handlePosition = (pos: GeolocationPosition) => {
+        setGpsPerm('granted');
+        const sample: TelemetrySample = {
+          latitude: pos.coords.latitude,
+          longitude: pos.coords.longitude,
+          accuracy_meters:
+            typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : null,
+          speed_mps: typeof pos.coords.speed === 'number' ? pos.coords.speed : null,
+          heading_deg:
+            typeof pos.coords.heading === 'number' && !Number.isNaN(pos.coords.heading)
+              ? pos.coords.heading
+              : null,
+          timestamp: new Date().toLocaleTimeString(),
+        };
+        setTelemetry(sample);
+        setErrorMsg(null);
+
+        const now = Date.now();
+        if (now - lastSentAtRef.current >= MIN_PING_INTERVAL_MS) {
+          lastSentAtRef.current = now;
+          void sendPing(sid, {
+            latitude: sample.latitude,
+            longitude: sample.longitude,
+            accuracy_meters: sample.accuracy_meters,
+            speed_mps: sample.speed_mps,
+            heading_deg: sample.heading_deg,
+          });
+        }
+      };
+
+      const handleGeoError = (geoErr: GeolocationPositionError) => {
+        if (geoErr.code === geoErr.PERMISSION_DENIED) {
+          setGpsPerm('denied');
+          setErrorMsg(
+            'Location permission denied. Enable browser GPS access to transmit live work coordinates.'
+          );
+        } else if (geoErr.code === geoErr.TIMEOUT) {
+          setErrorMsg('GPS lock timed out. Waiting for next hardware position fix.');
+        } else {
+          setErrorMsg('Unable to acquire device GPS signal right now.');
+        }
+      };
+
+      watchIdRef.current = navigator.geolocation.watchPosition(
+        handlePosition,
+        handleGeoError,
+        {
+          enableHighAccuracy: true,
+          maximumAge: 10_000,
+          timeout: 15_000,
+        }
+      );
+    },
+    [clearWatch, sendPing]
+  );
 
   const startTracking = async () => {
     if (!consentChecked) return;
     setErrorMsg(null);
+    setStatusNotice(null);
     try {
+      const targetTaskId = (taskId || selectedTaskId).trim() || null;
       const res = await apiFetch<{ id: string }>('/tracking/sessions/start', {
         method: 'POST',
-        body: JSON.stringify({ task_id: taskId ?? null, consent_given: true }),
+        body: JSON.stringify({ task_id: targetTaskId, consent_given: true }),
       });
+      sessionIdRef.current = res.id;
       setSessionId(res.id);
       setShowConsent(false);
-      void sendCurrentPosition(res.id);
-      intervalRef.current = window.setInterval(() => {
-        void sendCurrentPosition(res.id);
-      }, 20_000);
+      startWatch(res.id);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : 'Unable to start tracking');
+      setErrorMsg(err instanceof ApiError ? err.message : 'Unable to start tracking session.');
     }
   };
 
   const stopTracking = async () => {
-    if (!sessionId) return;
-    if (intervalRef.current) {
-      window.clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    clearWatch();
     try {
-      await apiFetch(`/tracking/sessions/${sessionId}/stop`, { method: 'POST' });
+      await apiFetch(`/tracking/sessions/${sid}/stop`, { method: 'POST' });
     } finally {
-      setSessionId(null);
-      setConsentChecked(false);
+      terminateLocalSession('Tracking session ended cleanly.');
     }
   };
 
+  const permissionBadgeClass =
+    gpsPerm === 'granted'
+      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30'
+      : gpsPerm === 'denied' || gpsPerm === 'unavailable'
+        ? 'bg-rose-500/20 text-rose-200 border-rose-400/30'
+        : 'bg-amber-500/20 text-amber-200 border-amber-400/30';
+
   return (
-    <div className="rounded-2xl bg-[#0B3048] text-[#F2F0E9] p-4 space-y-3 border border-[#F2F0E9]/15">
+    <div className="rounded-2xl bg-[var(--ss-bg-nav)] text-[var(--ss-text-on-nav)] p-4 sm:p-5 space-y-3 border border-[var(--ss-border-nav)] shadow-lg">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-start gap-3 min-w-0">
           <span
-            className={`h-2.5 w-2.5 rounded-full ${
-              sessionId ? 'bg-[#B9F12F] animate-pulse' : 'bg-[#F2F0E9]/40'
+            className={`mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ${
+              sessionId ? 'bg-[var(--ss-accent)] animate-pulse' : 'bg-white/40'
             }`}
           />
-          <div>
-            <p className="text-sm font-bold flex items-center gap-1.5">
-              <Navigation className="h-4 w-4 text-[#B9F12F]" />
-              {sessionId ? 'Work Location Tracking Active' : 'Location Tracking Paused'}
-            </p>
-            <p className="text-[11px] text-[#F2F0E9]/70">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-bold flex items-center gap-1.5">
+                <Navigation className="h-4 w-4 text-[var(--ss-accent)] shrink-0" />
+                <span>
+                  {sessionId ? 'Work Location Tracking Active' : 'Location Tracking Paused'}
+                </span>
+              </p>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${permissionBadgeClass}`}
+              >
+                <Radio className="h-3 w-3" />
+                GPS: {gpsPerm}
+              </span>
+              {!isOnline && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 border border-amber-400/40 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                  <WifiOff className="h-3 w-3" />
+                  Offline Queue ({queuedCount})
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-[11px] text-[var(--ss-text-on-nav-muted)]">
               {sessionId
-                ? `Last update: ${lastPing ?? 'Acquiring GPS...'}. Tracking pauses if browser is closed.`
-                : 'Consent-based work tracking only. Never tracks outside active sessions.'}
+                ? `Last sync: ${lastPing ?? 'Acquiring initial GPS fix...'} · Browser foreground watch active (pauses when tab/browser closes).`
+                : 'Explicit opt-in session tracking only. Never records location without active consent or after task completion.'}
             </p>
           </div>
         </div>
 
-        {sessionId ? (
-          <button
-            type="button"
-            onClick={() => void stopTracking()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#B9F12F] text-[#0B3048] px-3.5 py-2 text-xs font-bold"
-          >
-            <Square className="h-3.5 w-3.5" />
-            Stop Tracking
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setShowConsent((p) => !p)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#B9F12F] text-[#0B3048] px-3.5 py-2 text-xs font-bold"
-          >
-            <MapPin className="h-3.5 w-3.5" />
-            Start Work Tracking
-          </button>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {sessionId ? (
+            <button
+              type="button"
+              onClick={() => void stopTracking()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3.5 py-2 text-xs font-bold shadow-sm hover:opacity-95"
+            >
+              <Square className="h-3.5 w-3.5" />
+              Stop Tracking
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowConsent((p) => !p)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3.5 py-2 text-xs font-bold shadow-sm hover:opacity-95"
+            >
+              <MapPin className="h-3.5 w-3.5" />
+              Start Work Tracking
+            </button>
+          )}
+        </div>
       </div>
 
+      {sessionId && telemetry && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-xl bg-white/5 border border-white/10 p-2.5 text-[11px] font-mono">
+          <div className="truncate">
+            <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+              Coordinates
+            </span>
+            <span>
+              {telemetry.latitude.toFixed(5)}, {telemetry.longitude.toFixed(5)}
+            </span>
+          </div>
+          <div>
+            <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+              Accuracy
+            </span>
+            <span>
+              {telemetry.accuracy_meters != null
+                ? `±${Math.round(telemetry.accuracy_meters)} m`
+                : 'N/A'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Gauge className="h-3.5 w-3.5 text-[var(--ss-accent)] shrink-0" />
+            <div>
+              <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+                Speed
+              </span>
+              <span>
+                {telemetry.speed_mps != null
+                  ? `${(telemetry.speed_mps * 3.6).toFixed(1)} km/h`
+                  : 'Stationary'}
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Compass className="h-3.5 w-3.5 text-[var(--ss-accent)] shrink-0" />
+            <div>
+              <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+                Heading
+              </span>
+              <span>
+                {telemetry.heading_deg != null ? `${Math.round(telemetry.heading_deg)}°` : 'N/A'}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showConsent && !sessionId && (
-        <div className="rounded-xl bg-[#F2F0E9] text-[#0B3048] p-3.5 space-y-2.5 text-xs">
-          <label className="flex items-start gap-2 cursor-pointer">
+        <div className="rounded-xl bg-[var(--ss-bg-page)] text-[var(--ss-text-primary)] border border-[var(--ss-border)] p-4 space-y-3 text-xs">
+          {!taskId && activeTasks.length > 0 && (
+            <div>
+              <label
+                htmlFor="tracking-task-select"
+                className="block font-semibold uppercase tracking-wide text-[11px] text-[var(--ss-text-muted)] mb-1"
+              >
+                Link Active Field Task (Optional)
+              </label>
+              <select
+                id="tracking-task-select"
+                value={selectedTaskId}
+                onChange={(e) => setSelectedTaskId(e.target.value)}
+                className="w-full rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] px-3 py-2 text-xs text-[var(--ss-text-primary)]"
+              >
+                <option value="">General field shift (no task lock)</option>
+                {activeTasks.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.title} ({t.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <label className="flex items-start gap-2.5 cursor-pointer">
             <input
               type="checkbox"
               checked={consentChecked}
               onChange={(e) => setConsentChecked(e.target.checked)}
-              className="mt-0.5 h-4 w-4 accent-[#0B3048]"
+              className="mt-0.5 h-4 w-4 rounded accent-[var(--ss-accent)]"
             />
-            <span>
-              I consent to share my work GPS location during this active field session (updated
-              every 20 seconds while this app remains open).
+            <span className="leading-relaxed">
+              <strong className="inline-flex items-center gap-1">
+                <ShieldCheck className="h-3.5 w-3.5 text-[var(--ss-accent)]" />
+                Explicit Tracking Consent:
+              </strong>{' '}
+              I consent to share my browser GPS coordinates, accuracy, speed, and heading while
+              this session is active. Tracking updates every 15s while this tab remains open and
+              automatically stops when I click Stop or when the linked task finishes.
             </span>
           </label>
-          <div className="flex justify-end gap-2">
+
+          <p className="text-[11px] text-[var(--ss-text-muted)] flex items-start gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-500" />
+            Browser limitation: web geolocation stops if you close this tab or lock the browser in
+            background. Native OS background tracking is not active.
+          </p>
+
+          <div className="flex flex-wrap justify-end gap-2">
             <button
               type="button"
               onClick={() => setShowConsent(false)}
-              className="rounded border border-[#0B3048]/25 px-3 py-1 font-semibold"
+              className="rounded-lg border border-[var(--ss-border)] px-3.5 py-1.5 font-semibold"
             >
               Cancel
             </button>
             <button
               type="button"
-              disabled={!consentChecked}
+              disabled={!consentChecked || gpsPerm === 'unavailable'}
               onClick={() => void startTracking()}
-              className="rounded bg-[#B9F12F] text-[#0B3048] px-3 py-1 font-bold disabled:opacity-50"
+              className="rounded-lg bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3.5 py-1.5 font-bold disabled:opacity-50"
             >
-              Confirm & Start
+              Confirm & Start Tracking
             </button>
           </div>
         </div>
       )}
 
-      {errorMsg && <p className="text-xs text-[#B9F12F]">{errorMsg}</p>}
+      {statusNotice && (
+        <p className="text-xs text-amber-200 flex items-center gap-1.5">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {statusNotice}
+        </p>
+      )}
+      {errorMsg && (
+        <p className="text-xs text-rose-300 flex items-center gap-1.5">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          {errorMsg}
+        </p>
+      )}
     </div>
   );
 }

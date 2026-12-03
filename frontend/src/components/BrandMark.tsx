@@ -1,14 +1,37 @@
 export function BrandMark({ compact = false }: { compact?: boolean }) {
   return (
     <div className="inline-flex items-center gap-2.5 select-none">
-      <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0B3048] border border-[#F2F0E9]/20">
-        <span className="h-3.5 w-3.5 rounded-full border-2 border-[#F2F0E9] flex items-center justify-center">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#B9F12F]" />
-        </span>
-      </span>
+      <div
+        className="h-9 w-9 rounded-xl flex items-center justify-center shadow-sm border border-white/15 shrink-0"
+        style={{
+          background:
+            'linear-gradient(135deg, #0D1B2A 0%, #0F8B8D 65%, #E59E52 120%)',
+        }}
+      >
+        <svg viewBox="0 0 24 24" className="h-5 w-5 text-[#FAF7F2]" fill="none">
+          <circle cx="12" cy="12" r="7.5" stroke="currentColor" strokeWidth="1.8" strokeOpacity="0.85" />
+          <path
+            d="M12 6.5V12L15.8 14.2"
+            stroke="#FAF7F2"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <circle cx="12" cy="12" r="2.2" fill="#E59E52" />
+        </svg>
+      </div>
       {!compact && (
-        <span className="text-lg font-bold tracking-tight">
-          Survey<span className="text-[#B9F12F] bg-[#0B3048] px-1.5 py-0.5 rounded ml-0.5">Sphere</span>
+        <span className="font-display font-bold tracking-tight text-lg whitespace-nowrap">
+          <span>Survey</span>
+          <span
+            className="ml-1 px-1.5 py-0.5 rounded-md text-xs font-semibold align-middle"
+            style={{
+              backgroundColor: 'var(--ss-accent)',
+              color: 'var(--ss-text-on-accent)',
+            }}
+          >
+            Sphere
+          </span>
         </span>
       )}
     </div>

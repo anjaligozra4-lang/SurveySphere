@@ -16,6 +16,7 @@ from app.core.permissions import (
     require_survey_draft_access,
 )
 from app.core.rate_limit import SlidingWindowRateLimiter
+from app.schemas.auth import LoginRequest, UserSummary
 from app.core.security import (
     create_access_token,
     create_refresh_token,
@@ -125,3 +126,24 @@ def test_rbac_dependencies_enforce_roles_and_draft_flag() -> None:
     test_app.dependency_overrides[get_current_user] = lambda: make_user(ROLE_ADMIN, True)
     assert client.get("/admin-only").status_code == 200
     assert client.get("/draft-access").status_code == 200
+
+
+def test_login_request_accepts_local_and_normalizes_email() -> None:
+    req = LoginRequest(email="  Admin@SurveySphere.LOCAL ", password="secret", remember_me=True)
+    assert req.email == "admin@surveysphere.local"
+    assert req.remember_me is True
+
+    summary = UserSummary(
+        id=uuid.uuid4(),
+        email="worker@surveysphere.local",
+        full_name="Worker",
+        role=ROLE_FIELD_WORKER,
+        is_active=True,
+        can_create_survey_drafts=False,
+        created_at=datetime.now(timezone.utc),
+    )
+    assert summary.email == "worker@surveysphere.local"
+
+    with pytest.raises(Exception):
+        LoginRequest(email="invalid-email", password="secret")
+

@@ -26,15 +26,15 @@ export default function ReportsPage() {
     const params = new URLSearchParams({ format });
     if (surveyId) params.set('survey_id', surveyId);
     if (teamId) params.set('team_id', teamId);
-    if (startDate) params.set('start_date', new Date(startDate).toISOString());
-    if (endDate) params.set('end_date', new Date(endDate).toISOString());
+    if (startDate) params.set('start_date', new Date(`${startDate}T00:00:00`).toISOString());
+    if (endDate) params.set('end_date', new Date(`${endDate}T23:59:59.999`).toISOString());
 
     const token = getAccessToken();
     const res = await fetch(`/api/v1/reports/export?${params.toString()}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!res.ok) {
-      setStatusMsg('Unable to generate export.');
+      setStatusMsg(`Unable to generate export (${res.status}).`);
       return;
     }
     const blob = await res.blob();

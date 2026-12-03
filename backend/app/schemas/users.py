@@ -2,15 +2,16 @@ from datetime import datetime
 from typing import Literal
 import uuid
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, Field
 
 from app.schemas.auth import UserSummary
+from app.schemas.common import AppEmail
 
 RoleLiteral = Literal["admin", "supervisor", "field_worker"]
 
 
 class UserCreateRequest(BaseModel):
-    email: EmailStr
+    email: AppEmail
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(min_length=2, max_length=150)
     phone: str | None = Field(default=None, max_length=30)

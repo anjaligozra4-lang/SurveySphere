@@ -10,6 +10,7 @@ from app.models.response import SurveyResponse
 from app.models.survey import Survey
 from app.models.task import Task
 from app.models.team import Team
+from app.models.tracking import TrackingSession
 from app.models.user import User
 from app.schemas.admin import (
     AdminOverviewResponse,
@@ -127,6 +128,29 @@ async def get_admin_overview(
 
     now = datetime.now(timezone.utc)
     total_tasks = int((await db.scalar(select(func.count(Task.id)))) or 0)
+    pending_tasks = int(
+        (
+            await db.scalar(
+                select(func.count(Task.id)).where(
+                    Task.status.in_(["pending", "assigned", "accepted", "in_progress"])
+                )
+            )
+        )
+        or 0
+    )
+    completed_tasks = int(
+        (await db.scalar(select(func.count(Task.id)).where(Task.status == "completed"))) or 0
+    )
+    live_workers_count = int(
+        (
+            await db.scalar(
+                select(func.count(func.distinct(TrackingSession.worker_id))).where(
+                    TrackingSession.status == "active"
+                )
+            )
+        )
+        or 0
+    )
     overdue_tasks = int(
         (
             await db.scalar(
@@ -158,9 +182,12 @@ async def get_admin_overview(
         supervisors_count=role_counts[ROLE_SUPERVISOR],
         field_workers_count=role_counts[ROLE_FIELD_WORKER],
         active_teams_count=active_teams_count,
+        live_workers_count=live_workers_count,
         total_surveys=total_surveys,
         active_surveys=active_surveys,
         total_tasks=total_tasks,
+        pending_tasks=pending_tasks,
+        completed_tasks=completed_tasks,
         overdue_tasks=overdue_tasks,
         total_responses=total_responses,
         flagged_responses=flagged_responses,

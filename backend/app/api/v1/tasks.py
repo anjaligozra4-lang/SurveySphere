@@ -14,6 +14,7 @@ from app.schemas.auth import MessageResponse
 from app.schemas.surveys import SurveyVersionDetail
 from app.schemas.tasks import (
     TaskAssignRequest,
+    TaskAssignmentPermissionsResponse,
     TaskAssistanceRequest,
     TaskCreateRequest,
     TaskDetailResponse,
@@ -34,6 +35,14 @@ def _client_ip(request: Request) -> str | None:
     if forwarded:
         return forwarded.split(",")[0].strip()
     return request.client.host if request.client else None
+
+
+@router.get("/permissions", response_model=TaskAssignmentPermissionsResponse)
+async def get_task_permissions(
+    actor: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> TaskAssignmentPermissionsResponse:
+    return await task_service.get_task_permissions(db, actor=actor)
 
 
 @router.get("/recommendations", response_model=list[WorkerRecommendation])

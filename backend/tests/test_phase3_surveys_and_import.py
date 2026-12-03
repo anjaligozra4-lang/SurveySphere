@@ -1,6 +1,8 @@
+from datetime import datetime, timezone
 import io
-import uuid
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+import uuid
 
 from docx import Document
 import fitz
@@ -9,8 +11,9 @@ from fastapi.testclient import TestClient
 import openpyxl
 import pytest
 
-from app.core.permissions import ROLE_FIELD_WORKER, ROLE_SUPERVISOR, get_current_user
+from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR, get_current_user
 from app.main import app
+from app.services import survey_service
 from app.services.import_service import (
     generate_csv_template,
     generate_xlsx_template,
@@ -135,3 +138,87 @@ def test_worker_and_unpermitted_supervisor_blocked_from_studio() -> None:
         assert client.post("/api/v1/surveys", json={"title": "Test"}).status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_supervisor_sees_surveys_via_team_tasks_and_is_blocked_from_unrelated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+    sup = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="supervisor@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_SUPERVISOR),
+        is_active=True,
+        can_create_survey_drafts=False,
+    )
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="admin@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_ADMIN),
+        is_active=True,
+        can_create_survey_drafts=True,
+    )
+    team_survey_id = uuid.uuid4()
+    unrelated_survey_id = uuid.uuid4()
+
+    def _make_survey(sid: uuid.UUID, title: str):
+        ver = SimpleNamespace(
+            id=uuid.uuid4(),
+            survey_id=sid,
+            version_number=1,
+            is_published=True,
+            sections=[],
+            questions=[],
+            published_at=now,
+            created_at=now,
+        )
+        return SimpleNamespace(
+            id=sid,
+            title=title,
+            description=None,
+            category_id=None,
+            category=None,
+            target_audience="General",
+            objective=None,
+            instructions=None,
+            status="published",
+            start_date=None,
+            end_date=None,
+            response_target=100,
+            created_by=admin.id,
+            versions=[ver],
+            locations=[],
+            assignments=[],
+            created_at=now,
+            updated_at=now,
+        )
+
+    team_survey = _make_survey(team_survey_id, "Punjab Public Opinion Survey")
+    unrelated_survey = _make_survey(unrelated_survey_id, "Unrelated Region Survey")
+
+    db = AsyncMock()
+    db.scalars = AsyncMock(return_value=SimpleNamespace(all=lambda: [team_survey, unrelated_survey]))
+    monkeypatch.setattr(
+        survey_service,
+        "get_supervisor_task_survey_ids",
+        AsyncMock(return_value={team_survey_id}),
+    )
+
+    sup_list = await survey_service.list_surveys(db, actor=sup)  # type: ignore[arg-type]
+    assert [s.id for s in sup_list] == [team_survey_id]
+
+    admin_list = await survey_service.list_surveys(db, actor=admin)  # type: ignore[arg-type]
+    assert {s.id for s in admin_list} == {team_survey_id, unrelated_survey_id}
+
+    monkeypatch.setattr(survey_service, "_load_survey", AsyncMock(return_value=team_survey))
+    detail = await survey_service.get_survey_detail(
+        db, survey_id=team_survey_id, actor=sup  # type: ignore[arg-type]
+    )
+    assert detail.title == "Punjab Public Opinion Survey"
+
+    monkeypatch.setattr(survey_service, "_load_survey", AsyncMock(return_value=unrelated_survey))
+    with pytest.raises(HTTPException) as exc:
+        await survey_service.get_survey_detail(
+            db, survey_id=unrelated_survey_id, actor=sup  # type: ignore[arg-type]
+        )
+    assert exc.value.status_code == 403

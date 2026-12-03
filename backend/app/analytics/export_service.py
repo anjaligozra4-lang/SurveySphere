@@ -8,6 +8,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.permissions import ROLE_SUPERVISOR
 from app.models.response import SurveyResponse
@@ -26,7 +27,15 @@ async def fetch_filtered_responses_for_export(
     start_date: datetime | None = None,
     end_date: datetime | None = None,
 ) -> list[dict]:
-    stmt = select(SurveyResponse).where(SurveyResponse.status != "draft")
+    stmt = (
+        select(SurveyResponse)
+        .options(
+            selectinload(SurveyResponse.task),
+            selectinload(SurveyResponse.worker),
+            selectinload(SurveyResponse.answers),
+        )
+        .where(SurveyResponse.status != "draft")
+    )
     if start_date:
         stmt = stmt.where(SurveyResponse.submitted_at >= start_date)
     if end_date:
