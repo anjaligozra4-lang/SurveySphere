@@ -507,11 +507,12 @@ async def create_task(
             body=f"You have been assigned: {task.title}",
             link_url="/worker/tasks",
         )
+    await db.commit()
     if assigned_worker is not None:
         await _send_task_assignment_notification_email(
             db, task=task, actor=actor, worker=assigned_worker, ip_address=ip_address
         )
-    await db.commit()
+        await db.commit()
     return await get_task_detail(db, task_id=task.id, actor=actor)
 
 
@@ -602,6 +603,11 @@ async def assign_task(
         metadata={"assigned_to_id": str(payload.assigned_to_id) if payload.assigned_to_id else None},
         ip_address=ip_address,
     )
+    should_send_email = (
+        payload.assigned_to_id is not None
+        and task.assigned_to_id != prev_assigned_to_id
+        and task.assigned_to is not None
+    )
     if payload.assigned_to_id is not None and task.assigned_to_id != prev_assigned_to_id:
         await create_notification(
             db,
@@ -611,11 +617,12 @@ async def assign_task(
             body=f"You have been assigned: {task.title}",
             link_url="/worker/tasks",
         )
-        if task.assigned_to is not None:
-            await _send_task_assignment_notification_email(
-                db, task=task, actor=actor, worker=task.assigned_to, ip_address=ip_address
-            )
     await db.commit()
+    if should_send_email and task.assigned_to is not None:
+        await _send_task_assignment_notification_email(
+            db, task=task, actor=actor, worker=task.assigned_to, ip_address=ip_address
+        )
+        await db.commit()
     return await get_task_detail(db, task_id=task.id, actor=actor)
 
 

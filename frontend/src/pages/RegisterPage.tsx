@@ -27,7 +27,7 @@ import type { UserRole } from '@/types/auth';
 const ROLE_OPTIONS: Array<{ value: UserRole; label: string; hint: string }> = [
   { value: 'admin', label: 'Admin', hint: 'Invitation / Auth Required' },
   { value: 'supervisor', label: 'Supervisor', hint: 'Admin Approval Required' },
-  { value: 'field_worker', label: 'Field Worker', hint: 'Email Verification' },
+  { value: 'field_worker', label: 'Field Worker', hint: 'Immediate Activation' },
 ];
 
 const registerSchema = z

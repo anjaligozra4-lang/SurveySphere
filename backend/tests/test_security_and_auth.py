@@ -560,3 +560,46 @@ async def test_public_registration_blocks_admin_supervisor_and_verifies_worker_e
         )
     assert exc_reuse.value.status_code == 400
 
+
+def test_production_settings_reject_insecure_jwt_or_incomplete_smtp() -> None:
+    """Production APP_ENV must fail fast if JWT keys are defaults/short or SMTP is misconfigured."""
+    from app.core.config import Settings
+
+    with pytest.raises(ValueError, match="JWT_SECRET_KEY"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            JWT_SECRET_KEY="change-me-in-env-min-32-chars-access",
+            JWT_REFRESH_SECRET_KEY="x" * 32,
+        )
+
+    with pytest.raises(ValueError, match="JWT_REFRESH_SECRET_KEY"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            JWT_SECRET_KEY="y" * 32,
+            JWT_REFRESH_SECRET_KEY="short",
+        )
+
+    with pytest.raises(ValueError, match="SMTP_HOST"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            JWT_SECRET_KEY="a" * 32,
+            JWT_REFRESH_SECRET_KEY="b" * 32,
+            SMTP_ENABLED=True,
+            SMTP_HOST="",
+            EMAIL_FROM="",
+        )
+
+    valid = Settings(
+        _env_file=None,
+        APP_ENV="production",
+        JWT_SECRET_KEY="a" * 32,
+        JWT_REFRESH_SECRET_KEY="b" * 32,
+        SMTP_ENABLED=True,
+        SMTP_HOST="smtp.gmail.com",
+        EMAIL_FROM="alerts@surveysphere.org",
+    )
+    assert valid.APP_ENV == "production"
+

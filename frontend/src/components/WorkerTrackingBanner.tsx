@@ -318,8 +318,17 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
     clearWatch();
     try {
       await apiFetch(`/tracking/sessions/${sid}/stop`, { method: 'POST' });
-    } finally {
       terminateLocalSession('Tracking session ended cleanly.');
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 400)) {
+        terminateLocalSession('Tracking session was already closed on the server.');
+      } else {
+        setErrorMsg(
+          err instanceof ApiError
+            ? `Failed to stop tracking session: ${err.message}`
+            : 'Failed to stop tracking session. Please retry.'
+        );
+      }
     }
   };
 

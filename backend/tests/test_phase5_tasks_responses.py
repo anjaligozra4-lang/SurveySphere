@@ -1079,3 +1079,168 @@ def test_worker_assignment_visibility_and_cross_worker_isolation(
         assert forbidden_resp.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_assign_task_commits_before_sending_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task assignment must commit to DB before dispatching SMTP email."""
+    from types import SimpleNamespace
+    import uuid
+    from app.schemas.tasks import TaskAssignRequest
+    from app.services import task_service
+
+    events: list[str] = []
+    admin_id = uuid.uuid4()
+    worker_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    admin = SimpleNamespace(
+        id=admin_id,
+        email="admin@surveysphere.local",
+        full_name="Admin",
+        role=SimpleNamespace(name="admin"),
+        is_active=True,
+    )
+    worker = SimpleNamespace(
+        id=worker_id,
+        email="worker.commit@gmail.com",
+        full_name="Worker Commit",
+        role=SimpleNamespace(name="field_worker"),
+        is_active=True,
+    )
+    task = SimpleNamespace(
+        id=task_id,
+        survey_id=uuid.uuid4(),
+        parent_campaign_id=None,
+        parent_campaign=None,
+        survey=SimpleNamespace(id=uuid.uuid4(), title="Form", parent_survey_id=None, parent_survey=None),
+        survey_version_id=uuid.uuid4(),
+        team_id=None,
+        team=None,
+        assigned_to_id=None,
+        assigned_to=None,
+        assigned_by_id=admin_id,
+        location_id=None,
+        location=None,
+        title="Verify Commit Order",
+        instructions=None,
+        priority="medium",
+        status="pending",
+        deadline=None,
+        completed_at=None,
+        created_at=now,
+        updated_at=now,
+        history=[],
+    )
+
+    class OrderDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM notification_preferences" in sql:
+                return None
+            if "FROM users" in sql:
+                return worker
+            return task
+
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [])
+
+        def add(self, _obj):
+            return None
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            events.append("commit")
+
+    async def fake_send(**_kwargs):
+        events.append("send_email")
+        return True, None
+
+    monkeypatch.setattr(task_service, "send_task_assignment_email", fake_send)
+
+    await task_service.assign_task(
+        OrderDB(),  # type: ignore[arg-type]
+        task_id=task_id,
+        payload=TaskAssignRequest(assigned_to_id=worker_id),
+        actor=admin,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    assert events.index("commit") < events.index("send_email")
+
+
+@pytest.mark.asyncio
+async def test_offline_sync_validates_required_questions_and_approved_lock() -> None:
+    """Offline sync rejects missing required answers as conflict; approved responses cannot be resubmitted."""
+    from types import SimpleNamespace
+    import uuid
+    from fastapi import HTTPException
+    from app.schemas.responses import OfflineSyncBatchRequest, OfflineSyncItem, ResponseSubmitPayload
+    from app.services import response_service
+
+    worker_id = uuid.uuid4()
+    version_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    req_q_id = uuid.uuid4()
+    worker = SimpleNamespace(id=worker_id, full_name="W", email="w@gmail.com")
+    task = SimpleNamespace(
+        id=task_id,
+        assigned_to_id=worker_id,
+        status="assigned",
+        survey_version_id=version_id,
+    )
+    required_q = SimpleNamespace(
+        id=req_q_id, text="Household Head Name", is_required=True, conditions=None
+    )
+
+    class SyncDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM survey_responses" in sql:
+                return None
+            if "FROM tasks" in sql:
+                return task
+            return None
+
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [required_q])
+
+        async def commit(self):
+            return None
+
+    batch = OfflineSyncBatchRequest(
+        items=[
+            OfflineSyncItem(
+                idempotency_key=uuid.uuid4(),
+                task_id=task_id,
+                survey_version_id=version_id,
+                answers=[],
+            )
+        ]
+    )
+    res = await response_service.sync_offline_batch(
+        SyncDB(),  # type: ignore[arg-type]
+        payload=batch,
+        worker=worker,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    assert len(res.results) == 1
+    assert res.results[0].status == "conflict"
+
+    class ApprovedRespDB:
+        async def scalar(self, _stmt):
+            return SimpleNamespace(id=uuid.uuid4(), worker_id=worker_id, status="approved")
+
+    with pytest.raises(HTTPException) as exc_locked:
+        await response_service.submit_response(
+            ApprovedRespDB(),  # type: ignore[arg-type]
+            response_id=uuid.uuid4(),
+            payload=ResponseSubmitPayload(answers=[]),
+            worker=worker,  # type: ignore[arg-type]
+            ip_address="127.0.0.1",
+        )
+    assert exc_locked.value.status_code == 400

@@ -22,13 +22,15 @@ async def lifespan(_: FastAPI):
     await engine.dispose()
 
 
+_is_prod_locked = settings.APP_ENV.strip().lower() == "production" and not settings.DEBUG
+
 app = FastAPI(
     title=settings.APP_NAME,
     description="Intelligent Survey Management and Field Workforce Tracking System",
     version="0.1.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json",
+    docs_url=None if _is_prod_locked else "/docs",
+    redoc_url=None if _is_prod_locked else "/redoc",
+    openapi_url=None if _is_prod_locked else "/openapi.json",
     lifespan=lifespan,
 )
 

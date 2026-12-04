@@ -115,6 +115,32 @@ export class ApiError extends Error {
   }
 }
 
+const REQUEST_TIMEOUT_MS = 45_000;
+
+async function fetchWithTimeout(input: string, init: RequestInit): Promise<Response> {
+  if (init.signal) {
+    return fetch(input, init);
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(
+        504,
+        'The server is taking longer than expected to respond (it may be waking up). Please retry.'
+      );
+    }
+    throw new ApiError(
+      0,
+      'Unable to reach the SurveySphere server. Check your connection and try again.'
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function apiFetch<T>(
   path: string,
   options: RequestInit & { skipAuth?: boolean } = {}
@@ -132,7 +158,7 @@ export async function apiFetch<T>(
     }
   }
 
-  let response = await fetch(`${API_BASE}${path}`, {
+  let response = await fetchWithTimeout(`${API_BASE}${path}`, {
     ...rest,
     headers: reqHeaders,
   });
@@ -141,7 +167,7 @@ export async function apiFetch<T>(
     const newToken = await attemptTokenRefresh();
     if (newToken) {
       reqHeaders.set('Authorization', `Bearer ${newToken}`);
-      response = await fetch(`${API_BASE}${path}`, {
+      response = await fetchWithTimeout(`${API_BASE}${path}`, {
         ...rest,
         headers: reqHeaders,
       });

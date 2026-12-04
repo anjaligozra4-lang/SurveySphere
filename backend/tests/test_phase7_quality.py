@@ -2,6 +2,7 @@ import uuid
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.core.permissions import ROLE_FIELD_WORKER, get_current_user
 from app.main import app
@@ -66,3 +67,44 @@ def test_worker_cannot_review_responses() -> None:
         assert res.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_review_rejects_draft_and_locked_approved_responses() -> None:
+    """Draft responses cannot be reviewed and already approved responses are locked."""
+    from fastapi import HTTPException
+    from app.services import quality_service
+
+    admin = SimpleNamespace(id=uuid.uuid4(), role=SimpleNamespace(name="admin"))
+
+    class DraftDB:
+        async def scalar(self, _stmt):
+            return SimpleNamespace(id=uuid.uuid4(), status="draft", task_id=uuid.uuid4())
+
+    with pytest.raises(HTTPException) as exc_draft:
+        await quality_service.review_survey_response(
+            DraftDB(),  # type: ignore[arg-type]
+            response_id=uuid.uuid4(),
+            decision="approved",
+            reason="Approve draft",
+            correction_notes=None,
+            reviewer=admin,  # type: ignore[arg-type]
+            ip_address="127.0.0.1",
+        )
+    assert exc_draft.value.status_code == 400
+
+    class ApprovedDB:
+        async def scalar(self, _stmt):
+            return SimpleNamespace(id=uuid.uuid4(), status="approved", task_id=uuid.uuid4())
+
+    with pytest.raises(HTTPException) as exc_approved:
+        await quality_service.review_survey_response(
+            ApprovedDB(),  # type: ignore[arg-type]
+            response_id=uuid.uuid4(),
+            decision="rejected",
+            reason="Reverse approval",
+            correction_notes=None,
+            reviewer=admin,  # type: ignore[arg-type]
+            ip_address="127.0.0.1",
+        )
+    assert exc_approved.value.status_code == 400
