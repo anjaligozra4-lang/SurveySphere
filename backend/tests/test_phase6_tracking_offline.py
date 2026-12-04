@@ -348,3 +348,252 @@ async def test_websocket_credential_extraction_and_security_gates(monkeypatch: p
     await tracking_api.tracking_websocket(ws_admin, token=None)  # type: ignore[arg-type]
     assert closed_codes == []
     assert ws_admin.accepted_subprotocol == "surveysphere"
+
+
+async def test_live_sessions_campaign_filter_and_fields() -> None:
+    from datetime import datetime, timezone
+    from app.services.tracking_service import get_live_sessions
+
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        role=SimpleNamespace(name=ROLE_ADMIN),
+        is_active=True,
+    )
+    survey_a = uuid.uuid4()
+    survey_b = uuid.uuid4()
+    w1_id = uuid.uuid4()
+    w2_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    s1 = SimpleNamespace(
+        id=uuid.uuid4(),
+        worker_id=w1_id,
+        worker=SimpleNamespace(full_name="Worker Alpha", email="alpha@surveysphere.local"),
+        task_id=uuid.uuid4(),
+        task=SimpleNamespace(
+            title="Task A",
+            status="in_progress",
+            survey_id=survey_a,
+            survey=SimpleNamespace(title="Campaign A"),
+            location_id=None,
+        ),
+        status="active",
+        consent_given=True,
+        consent_timestamp=now,
+        started_at=now,
+        ended_at=None,
+    )
+    s2 = SimpleNamespace(
+        id=uuid.uuid4(),
+        worker_id=w2_id,
+        worker=SimpleNamespace(full_name="Worker Beta", email="beta@surveysphere.local"),
+        task_id=uuid.uuid4(),
+        task=SimpleNamespace(
+            title="Task B",
+            status="in_progress",
+            survey_id=survey_b,
+            survey=SimpleNamespace(title="Campaign B"),
+            location_id=None,
+        ),
+        status="active",
+        consent_given=True,
+        consent_timestamp=now,
+        started_at=now,
+        ended_at=None,
+    )
+    upd = SimpleNamespace(
+        latitude=30.9,
+        longitude=75.85,
+        accuracy_meters=14.0,
+        speed_mps=1.2,
+        heading_deg=90.0,
+        recorded_at=now,
+    )
+
+    class FakeLiveDB:
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [s1, s2])
+
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM location_updates" in sql:
+                return upd
+            if "count(survey_responses.id)" in sql:
+                return 3
+            if "count(tasks.id)" in sql:
+                return 1
+            return None
+
+    res = await get_live_sessions(FakeLiveDB(), actor=admin, survey_id=survey_a)  # type: ignore[arg-type]
+    assert len(res) == 1
+    assert res[0].worker_name == "Worker Alpha"
+    assert res[0].survey_id == survey_a
+    assert res[0].survey_title == "Campaign A"
+    assert res[0].completed_surveys_count == 3
+
+
+async def test_live_sessions_excludes_unconsented_and_includes_constituency_and_campaign() -> None:
+    from datetime import datetime, timezone
+    from app.services.tracking_service import get_live_sessions
+
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        role=SimpleNamespace(name=ROLE_ADMIN),
+        is_active=True,
+    )
+    parent_campaign_id = uuid.uuid4()
+    child_survey_id = uuid.uuid4()
+    loc_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    consented = SimpleNamespace(
+        id=uuid.uuid4(),
+        worker_id=uuid.uuid4(),
+        worker=SimpleNamespace(full_name="Consented Worker", email="consented@surveysphere.local"),
+        task_id=uuid.uuid4(),
+        task=SimpleNamespace(
+            title="Ward 5 Household Survey",
+            status="in_progress",
+            survey_id=child_survey_id,
+            parent_campaign_id=parent_campaign_id,
+            parent_campaign=SimpleNamespace(id=parent_campaign_id, title="Punjab Main Campaign"),
+            survey=SimpleNamespace(id=child_survey_id, title="Household Questionnaire", parent_survey_id=parent_campaign_id),
+            location_id=loc_id,
+        ),
+        status="active",
+        consent_given=True,
+        consent_timestamp=now,
+        started_at=now,
+        ended_at=None,
+    )
+    unconsented = SimpleNamespace(
+        id=uuid.uuid4(),
+        worker_id=uuid.uuid4(),
+        worker=SimpleNamespace(full_name="Unconsented Worker", email="unconsented@surveysphere.local"),
+        task_id=None,
+        task=None,
+        status="active",
+        consent_given=False,
+        consent_timestamp=None,
+        started_at=now,
+        ended_at=None,
+    )
+    upd = SimpleNamespace(
+        latitude=30.901,
+        longitude=75.857,
+        accuracy_meters=12.0,
+        speed_mps=1.5,
+        heading_deg=45.0,
+        recorded_at=now,
+    )
+    loc = SimpleNamespace(
+        id=loc_id,
+        name="Ward 5 Zone",
+        area_name="Ward 5",
+        district="Ludhiana",
+        constituency="Ludhiana West",
+        state="Punjab",
+    )
+
+    class FakeLiveDB:
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [consented, unconsented])
+
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM survey_locations" in sql:
+                return loc
+            if "FROM location_updates" in sql:
+                return upd
+            if "count(survey_responses.id)" in sql:
+                return 2
+            if "count(tasks.id)" in sql:
+                return 1
+            return None
+
+    res = await get_live_sessions(FakeLiveDB(), actor=admin)  # type: ignore[arg-type]
+    assert len(res) == 1
+    assert res[0].worker_name == "Consented Worker"
+    assert res[0].parent_campaign_id == parent_campaign_id
+    assert res[0].parent_campaign_title == "Punjab Main Campaign"
+    assert res[0].district == "Ludhiana"
+    assert res[0].constituency == "Ludhiana West"
+
+
+@pytest.mark.asyncio
+async def test_tracking_session_start_to_first_ping_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify start_tracking_session emits session_started(unavailable) and first ping emits location_update(live)."""
+    from app.schemas.tracking import LocationPingRequest
+    from app.services import tracking_service
+
+    worker_id = uuid.uuid4()
+    session_id = uuid.uuid4()
+    worker = SimpleNamespace(
+        id=worker_id,
+        full_name="Field Worker One",
+        email="worker1@gmail.com",
+        role=SimpleNamespace(name="field_worker"),
+    )
+    broadcasts: list[dict] = []
+
+    async def fake_broadcast(_wid, payload):
+        broadcasts.append(payload)
+
+    monkeypatch.setattr(tracking_service.tracking_ws_manager, "broadcast_location", fake_broadcast)
+
+    stored_session = {"row": None}
+
+    class FakeTrackDB:
+        def add(self, obj):
+            if hasattr(obj, "consent_given"):
+                obj.id = session_id
+                obj.task = None
+                stored_session["row"] = obj
+
+        async def execute(self, _stmt):
+            return None
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+        async def scalar(self, _stmt):
+            return stored_session["row"]
+
+    db = FakeTrackDB()
+    started = await tracking_service.start_tracking_session(
+        db,  # type: ignore[arg-type]
+        worker=worker,  # type: ignore[arg-type]
+        task_id=None,
+        consent_given=True,
+        ip_address="127.0.0.1",
+    )
+    assert started.status == "active"
+    assert started.location_status == "unavailable"
+    assert broadcasts[0]["type"] == "session_started"
+    assert broadcasts[0]["location_status"] == "unavailable"
+
+    ping_res = await tracking_service.record_location_ping(
+        db,  # type: ignore[arg-type]
+        session_id=session_id,
+        payload=LocationPingRequest(
+            latitude=30.901,
+            longitude=75.857,
+            accuracy_meters=14.0,
+            speed_mps=1.2,
+            heading_deg=90.0,
+        ),
+        worker=worker,  # type: ignore[arg-type]
+    )
+    assert ping_res["type"] == "location_update"
+    assert ping_res["location_status"] == "live"
+    assert broadcasts[1]["type"] == "location_update"
+    assert broadcasts[1]["latitude"] == 30.901
+    assert broadcasts[1]["longitude"] == 75.857

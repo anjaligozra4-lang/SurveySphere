@@ -14,12 +14,19 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError } from '@/api/client';
 import { BrandMark } from '@/components/BrandMark';
 import { ThermalBackdrop } from '@/components/ThermalBackdrop';
 import { ThemeQuickToggle } from '@/components/ThemeSwitcher';
 import { roleHomePath, useAuth } from '@/context/AuthContext';
+import type { UserRole } from '@/types/auth';
+
+const ROLE_OPTIONS: Array<{ value: UserRole; label: string; hint: string }> = [
+  { value: 'admin', label: 'Admin', hint: 'Organization & Operations' },
+  { value: 'supervisor', label: 'Supervisor', hint: 'Regional Team Oversight' },
+  { value: 'field_worker', label: 'Field Worker', hint: 'Field Companion' },
+];
 
 const loginSchema = z.object({
   email: z.string().trim().email('Please enter a valid email address'),
@@ -31,11 +38,19 @@ type LoginFormValues = z.infer<typeof loginSchema>;
 
 export default function LoginPage() {
   const { login } = useAuth();
+  const location = useLocation();
   const navigate = useNavigate();
   const reduced = useReducedMotion();
+  const navState = (location.state as { registeredEmail?: string; registeredMessage?: string } | null) ?? null;
+  const [selectedRole, setSelectedRole] = useState<UserRole>(
+    navState?.registeredEmail ? 'field_worker' : 'admin'
+  );
   const [showPassword, setShowPassword] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
+
+  const selectedRoleLabel =
+    ROLE_OPTIONS.find((r) => r.value === selectedRole)?.label ?? 'Admin';
 
   const {
     register,
@@ -43,18 +58,37 @@ export default function LoginPage() {
     formState: { errors, isSubmitting },
   } = useForm<LoginFormValues>({
     resolver: zodResolver(loginSchema),
-    defaultValues: { email: '', password: '', rememberMe: false },
+    defaultValues: {
+      email: navState?.registeredEmail ?? '',
+      password: '',
+      rememberMe: false,
+    },
   });
 
   const onSubmit = async (values: LoginFormValues) => {
     setServerError(null);
     try {
-      const user = await login(values.email.trim(), values.password, values.rememberMe);
+      const user = await login(
+        values.email.trim(),
+        values.password,
+        values.rememberMe,
+        selectedRole
+      );
+      if (user.role !== selectedRole) {
+        setServerError(
+          `Role mismatch: this account is not authorized as ${selectedRoleLabel}.`
+        );
+        return;
+      }
       setAuthenticated(true);
       navigate(roleHomePath(user.role), { replace: true });
     } catch (err) {
       setServerError(
-        err instanceof ApiError ? err.message : 'Unable to sign in. Please try again.'
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Unable to sign in. Please try again.'
       );
     }
   };
@@ -143,11 +177,22 @@ export default function LoginPage() {
               Welcome back
             </h1>
             <p className="mt-1.5 text-sm text-[#FAF7F2]/70">
-              Sign in with your organization credentials to continue.
+              Select your portal role and sign in with your organization credentials.
             </p>
           </motion.div>
 
           <AnimatePresence mode="wait">
+            {navState?.registeredMessage && !serverError && !authenticated && (
+              <motion.div
+                key="reg-success"
+                initial={reduced ? false : { opacity: 0, y: -4 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="mt-5 rounded-xl border border-[#2CB8B3]/50 bg-[#2CB8B3]/15 px-4 py-3 text-sm text-[#FAF7F2] flex items-center gap-2"
+              >
+                <CheckCircle2 className="h-4 w-4 text-[#2CB8B3] shrink-0" />
+                <span>{navState.registeredMessage}</span>
+              </motion.div>
+            )}
             {serverError && (
               <motion.div
                 key="auth-error"
@@ -170,12 +215,56 @@ export default function LoginPage() {
                 className="mt-5 rounded-xl border border-[#2CB8B3]/50 bg-[#2CB8B3]/15 px-4 py-3 text-sm text-[#FAF7F2] flex items-center gap-2"
               >
                 <CheckCircle2 className="h-4 w-4 text-[#2CB8B3]" />
-                <span>Authenticated. Opening workspace...</span>
+                <span>Authenticated as {selectedRoleLabel}. Opening workspace...</span>
               </motion.div>
             )}
           </AnimatePresence>
 
           <form onSubmit={handleSubmit(onSubmit)} className="mt-6 space-y-4" noValidate>
+            <div>
+              <span
+                id="login-role-label"
+                className="block text-xs font-semibold uppercase tracking-wider text-[#FAF7F2]/80 mb-2"
+              >
+                Sign In Role
+              </span>
+              <div
+                role="radiogroup"
+                aria-labelledby="login-role-label"
+                className="grid grid-cols-3 gap-2 rounded-2xl bg-[#091019]/80 p-1.5 border border-white/15"
+              >
+                {ROLE_OPTIONS.map((opt) => {
+                  const active = selectedRole === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => {
+                        setSelectedRole(opt.value);
+                        setServerError(null);
+                      }}
+                      className={`rounded-xl px-2.5 py-2.5 text-center transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-[#2CB8B3] ${
+                        active
+                          ? 'bg-[#2CB8B3] text-[#091318] shadow-md shadow-[#2CB8B3]/25 font-bold'
+                          : 'bg-transparent text-[#FAF7F2]/75 hover:bg-white/10 hover:text-[#FAF7F2] font-medium'
+                      }`}
+                    >
+                      <span className="block text-xs sm:text-sm leading-tight">{opt.label}</span>
+                      <span
+                        className={`hidden sm:block text-[10px] mt-0.5 ${
+                          active ? 'text-[#091318]/80' : 'text-[#FAF7F2]/55'
+                        }`}
+                      >
+                        {opt.hint}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             <div>
               <label
                 htmlFor="email"
@@ -273,9 +362,19 @@ export default function LoginPage() {
                   <span>Signing in...</span>
                 </>
               ) : (
-                <span>Sign In</span>
+                <span>Login as {selectedRoleLabel}</span>
               )}
             </motion.button>
+
+            <div className="pt-3 border-t border-white/10 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs">
+              <span className="text-[#FAF7F2]/70">New field worker joining your team?</span>
+              <Link
+                to="/register"
+                className="w-full sm:w-auto text-center rounded-xl border border-[#2CB8B3]/50 bg-[#2CB8B3]/10 hover:bg-[#2CB8B3]/20 px-4 py-2 font-bold text-[#2CB8B3] transition-colors"
+              >
+                Create Account
+              </Link>
+            </div>
           </form>
         </div>
       </motion.div>

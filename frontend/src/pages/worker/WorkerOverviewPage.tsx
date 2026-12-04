@@ -18,6 +18,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { apiFetch, ApiError } from '@/api/client';
 import { WorkerTrackingBanner } from '@/components/WorkerTrackingBanner';
 import { MetricCard, MotionPage, StatusPill } from '@/components/ui/Primitives';
+import { useAuth } from '@/context/AuthContext';
 import { useOfflineSync } from '@/context/OfflineSyncContext';
 import type { SurveyResponseItem, TaskSummary } from '@/types/task';
 
@@ -32,6 +33,7 @@ interface WorkerAnalytics {
 }
 
 export default function WorkerOverviewPage() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const {
     isOnline,
@@ -70,6 +72,13 @@ export default function WorkerOverviewPage() {
     queryKey: ['worker-analytics'],
     queryFn: () => apiFetch<WorkerAnalytics>('/analytics/worker').catch(() => null),
   });
+  const { data: teamContext } = useQuery({
+    queryKey: ['worker-team-context'],
+    queryFn: () =>
+      apiFetch<{ team_id: string | null; team_name: string | null; supervisor_name: string | null }>(
+        '/auth/me/team-context'
+      ).catch(() => ({ team_id: null, team_name: null, supervisor_name: null })),
+  });
 
   const sendHelp = useMutation({
     mutationFn: () =>
@@ -99,13 +108,26 @@ export default function WorkerOverviewPage() {
     <MotionPage className="space-y-5 max-w-4xl mx-auto">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold">Field Companion</h1>
+          <h1 className="font-display text-2xl font-bold">
+            Welcome{user?.full_name ? `, ${user.full_name}` : ''} — Field Companion
+          </h1>
           <p className="text-sm text-[var(--ss-text-muted)]">
-            Active tasks, deadlines, survey forms, and consent-based shift tracking.
+            {user?.email} · Account:{' '}
+            <strong className="text-[var(--ss-accent)]">
+              {user?.is_active ? 'Active' : 'Pending'}
+            </strong>
+            {' · '}Team: <strong>{teamContext?.team_name || primaryTask?.team_name || 'Unassigned'}</strong>
+            {' · '}Supervisor: <strong>{teamContext?.supervisor_name || 'Not assigned'}</strong>
           </p>
         </div>
         <div className="flex items-center gap-2 text-xs">
-          <span className="font-mono text-[11px] text-[var(--ss-text-muted)]">GPS Permission:</span>
+          <Link
+            to="/worker/notifications"
+            className="rounded-xl border border-[var(--ss-border)] px-3 py-1.5 font-semibold hover:border-[var(--ss-accent)]"
+          >
+            Notifications
+          </Link>
+          <span className="font-mono text-[11px] text-[var(--ss-text-muted)]">GPS:</span>
           <StatusPill
             status={gpsPerm === 'denied' ? 'permission_denied' : gpsPerm === 'granted' ? 'live' : 'stale'}
             label={gpsPerm === 'unknown' ? 'Check on Start' : gpsPerm}
@@ -164,7 +186,10 @@ export default function WorkerOverviewPage() {
                 Active Survey Task
               </span>
               <h2 className="font-display text-lg font-bold mt-0.5">{primaryTask.title}</h2>
-              <p className="text-xs text-[var(--ss-text-muted)]">{primaryTask.survey_title}</p>
+              <p className="text-xs text-[var(--ss-text-muted)]">
+                Main Campaign: {primaryTask.parent_campaign_title || primaryTask.survey_title} ·
+                Survey: {primaryTask.survey_title}
+              </p>
             </div>
             <StatusPill status={primaryTask.status} />
           </div>
@@ -232,16 +257,17 @@ export default function WorkerOverviewPage() {
       ) : (
         <div className="ss-glass rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h2 className="font-display font-bold">No Pending Tasks</h2>
-            <p className="text-xs text-[var(--ss-text-muted)]">
-              Check your full task queue or submission history.
+            <h2 className="font-display font-bold">No Assigned Survey or Task</h2>
+            <p className="text-xs text-[var(--ss-text-muted)] mt-1">
+              No survey or task assigned yet. Your administrator will notify you when work is
+              assigned.
             </p>
           </div>
           <Link
             to="/worker/tasks"
             className="min-h-[44px] inline-flex items-center rounded-xl bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-4 py-2 text-sm font-bold"
           >
-            View All Tasks
+            View My Tasks
           </Link>
         </div>
       )}

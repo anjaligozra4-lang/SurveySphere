@@ -657,12 +657,17 @@ async def get_live_sessions(
     team_id: uuid.UUID | None = None,
     district: str | None = None,
     area_id: uuid.UUID | None = None,
+    survey_id: uuid.UUID | None = None,
     search: str | None = None,
     active_only: bool = False,
 ) -> list[TrackingSessionOut]:
     stmt = (
         select(TrackingSession)
-        .options(selectinload(TrackingSession.worker), selectinload(TrackingSession.task))
+        .options(
+            selectinload(TrackingSession.worker),
+            selectinload(TrackingSession.task).selectinload(Task.survey).selectinload(Survey.parent_survey),
+            selectinload(TrackingSession.task).selectinload(Task.parent_campaign),
+        )
         .order_by(TrackingSession.started_at.desc())
     )
     if active_only:
@@ -680,12 +685,22 @@ async def get_live_sessions(
     results: list[TrackingSessionOut] = []
 
     for s in sessions:
+        if not getattr(s, "consent_given", True):
+            continue
         if s.worker_id in seen_workers:
             continue
         seen_workers.add(s.worker_id)
 
         worker_name = s.worker.full_name if s.worker else "Field Worker"
         if search and search.strip().lower() not in worker_name.lower():
+            continue
+        if survey_id and (
+            s.task is None
+            or (
+                s.task.survey_id != survey_id
+                and getattr(s.task, "parent_campaign_id", None) != survey_id
+            )
+        ):
             continue
 
         loc = None
@@ -752,6 +767,15 @@ async def get_live_sessions(
             task_status=task_status,
         )
 
+        parent_campaign_obj = None
+        if s.task:
+            task_survey = getattr(s.task, "survey", None)
+            parent_campaign_obj = getattr(s.task, "parent_campaign", None) or (
+                getattr(task_survey, "parent_survey", None)
+                if task_survey and getattr(task_survey, "parent_survey_id", None)
+                else task_survey
+            )
+
         results.append(
             TrackingSessionOut(
                 id=s.id,
@@ -762,8 +786,17 @@ async def get_live_sessions(
                 task_id=s.task_id,
                 task_title=s.task.title if s.task else None,
                 task_status=task_status,
+                survey_id=s.task.survey_id if s.task else None,
+                survey_title=s.task.survey.title if s.task and s.task.survey else None,
+                parent_campaign_id=(
+                    getattr(parent_campaign_obj, "id", s.task.survey_id if s.task else None)
+                    if parent_campaign_obj
+                    else None
+                ),
+                parent_campaign_title=parent_campaign_obj.title if parent_campaign_obj else None,
                 area_name=(loc.area_name or loc.name) if loc else None,
                 district=loc.district if loc else None,
+                constituency=loc.constituency if loc else None,
                 state=loc.state if loc else None,
                 status=s.status,
                 location_status=loc_status,  # type: ignore[arg-type]

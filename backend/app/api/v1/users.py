@@ -13,6 +13,8 @@ from app.schemas.users import (
     UserListResponse,
     UserResetAccessRequest,
     UserUpdateRequest,
+    WorkerInvitationOut,
+    WorkerInviteRequest,
 )
 from app.services import user_service
 
@@ -50,6 +52,50 @@ async def create_user(
 ) -> UserSummary:
     return await user_service.create_user(
         db, payload=payload, actor=actor, ip_address=_client_ip(request)
+    )
+
+
+@router.get("/workers/invitations", response_model=list[WorkerInvitationOut])
+async def list_worker_invitations(
+    _: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[WorkerInvitationOut]:
+    return await user_service.list_worker_invitations(db)
+
+
+@router.post("/workers/invite", response_model=WorkerInvitationOut, status_code=201)
+async def invite_worker(
+    payload: WorkerInviteRequest,
+    request: Request,
+    actor: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> WorkerInvitationOut:
+    return await user_service.invite_field_worker(
+        db, payload=payload, actor=actor, ip_address=_client_ip(request)
+    )
+
+
+@router.post("/workers/{user_id}/resend-invitation", response_model=WorkerInvitationOut)
+async def resend_worker_invitation(
+    user_id: uuid.UUID,
+    request: Request,
+    actor: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> WorkerInvitationOut:
+    return await user_service.resend_worker_invitation(
+        db, user_id=user_id, actor=actor, ip_address=_client_ip(request)
+    )
+
+
+@router.post("/workers/{user_id}/cancel-invitation", response_model=WorkerInvitationOut)
+async def cancel_worker_invitation(
+    user_id: uuid.UUID,
+    request: Request,
+    actor: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> WorkerInvitationOut:
+    return await user_service.cancel_worker_invitation(
+        db, user_id=user_id, actor=actor, ip_address=_client_ip(request)
     )
 
 

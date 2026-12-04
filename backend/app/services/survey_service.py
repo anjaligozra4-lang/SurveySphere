@@ -160,12 +160,15 @@ def _serialize_summary(s: Survey) -> SurveySummary:
     versions = sorted(s.versions, key=lambda v: v.version_number, reverse=True)
     published = next((v for v in versions if v.is_published), None)
     draft = next((v for v in versions if not v.is_published), None)
+    parent_survey = getattr(s, "parent_survey", None)
     return SurveySummary(
         id=s.id,
         title=s.title,
         description=s.description,
         category_id=s.category_id,
         category_name=s.category.name if s.category else None,
+        parent_survey_id=getattr(s, "parent_survey_id", None),
+        parent_survey_title=parent_survey.title if parent_survey else None,
         target_audience=s.target_audience,
         objective=s.objective,
         instructions=s.instructions,
@@ -299,10 +302,21 @@ async def get_survey_detail(db: AsyncSession, *, survey_id: uuid.UUID, actor: Us
 async def create_survey(
     db: AsyncSession, *, payload: SurveyCreateRequest, actor: User, ip_address: str | None
 ) -> SurveyDetailResponse:
+    if payload.parent_survey_id is not None:
+        parent = await db.scalar(
+            select(Survey.id).where(Survey.id == payload.parent_survey_id, Survey.deleted_at.is_(None))
+        )
+        if parent is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Original main survey/campaign not found",
+            )
+
     survey = Survey(
         title=payload.title.strip(),
         description=payload.description,
         category_id=payload.category_id,
+        parent_survey_id=payload.parent_survey_id,
         target_audience=payload.target_audience,
         objective=payload.objective,
         instructions=payload.instructions,
@@ -380,6 +394,22 @@ async def update_survey(
     _authorize_survey_edit(survey, actor)
     if survey.status == "archived":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Archived surveys cannot be edited")
+
+    if payload.parent_survey_id is not None:
+        if payload.parent_survey_id == survey.id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A survey cannot be its own parent campaign",
+            )
+        parent = await db.scalar(
+            select(Survey.id).where(Survey.id == payload.parent_survey_id, Survey.deleted_at.is_(None))
+        )
+        if parent is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Original main survey/campaign not found",
+            )
+        survey.parent_survey_id = payload.parent_survey_id
 
     for field in (
         "title",

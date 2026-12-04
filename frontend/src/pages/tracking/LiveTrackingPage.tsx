@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Compass,
+  Crosshair,
   Flame,
   Gauge,
   History,
@@ -46,8 +47,13 @@ interface LiveWorkerSession {
   task_id: string | null;
   task_title: string | null;
   task_status: string | null;
+  survey_id?: string | null;
+  survey_title?: string | null;
+  parent_campaign_id?: string | null;
+  parent_campaign_title?: string | null;
   area_name: string | null;
   district: string | null;
+  constituency?: string | null;
   state: string | null;
   status: string;
   location_status: LocationStatus;
@@ -191,6 +197,7 @@ export default function LiveTrackingPage() {
   const [teamFilter, setTeamFilter] = useState('');
   const [districtFilter, setDistrictFilter] = useState('');
   const [areaFilter, setAreaFilter] = useState('');
+  const [campaignFilter, setCampaignFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [selectedSession, setSelectedSession] = useState<LiveWorkerSession | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
@@ -261,12 +268,13 @@ export default function LiveTrackingPage() {
     isLoading,
     error: sessionsError,
   } = useQuery({
-    queryKey: ['tracking-live', teamFilter, districtFilter, areaFilter, searchQuery],
+    queryKey: ['tracking-live', teamFilter, districtFilter, areaFilter, campaignFilter, searchQuery],
     queryFn: () => {
       const params = new URLSearchParams();
       if (teamFilter) params.set('team_id', teamFilter);
       if (districtFilter) params.set('district', districtFilter);
       if (areaFilter) params.set('area_id', areaFilter);
+      if (campaignFilter) params.set('survey_id', campaignFilter);
       if (searchQuery.trim()) params.set('search', searchQuery.trim());
       return apiFetch<LiveWorkerSession[]>(`/tracking/live?${params.toString()}`);
     },
@@ -285,8 +293,9 @@ export default function LiveTrackingPage() {
   });
 
   const filteredSessions = useMemo(() => {
-    if (!statusFilter) return sessions;
-    return sessions.filter((s) => s.location_status === statusFilter);
+    const consented = sessions.filter((s) => s.consent_given);
+    if (!statusFilter) return consented;
+    return consented.filter((s) => s.location_status === statusFilter);
   }, [sessions, statusFilter]);
 
   useEffect(() => {
@@ -343,10 +352,14 @@ export default function LiveTrackingPage() {
             recorded_at?: string;
           };
           if (msg.type === 'location_update' && msg.session_id && msg.latitude != null && msg.longitude != null) {
+            let foundInCache = false;
             queryClient.setQueryData<LiveWorkerSession[]>(
-              ['tracking-live', teamFilter, districtFilter, areaFilter, searchQuery],
-              (prev) =>
-                prev?.map((item) =>
+              ['tracking-live', teamFilter, districtFilter, areaFilter, campaignFilter, searchQuery],
+              (prev) => {
+                if (!prev) return prev;
+                foundInCache = prev.some((item) => item.id === msg.session_id);
+                if (!foundInCache) return prev;
+                return prev.map((item) =>
                   item.id === msg.session_id
                     ? {
                         ...item,
@@ -362,8 +375,12 @@ export default function LiveTrackingPage() {
                         last_updated_at: msg.recorded_at ?? new Date().toISOString(),
                       }
                     : item
-                )
+                );
+              }
             );
+            if (!foundInCache) {
+              void refetch();
+            }
           } else {
             void refetch();
           }
@@ -388,7 +405,7 @@ export default function LiveTrackingPage() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [areaFilter, districtFilter, queryClient, refetch, searchQuery, teamFilter]);
+  }, [areaFilter, campaignFilter, districtFilter, queryClient, refetch, searchQuery, teamFilter]);
 
   // Initialize Leaflet Map cleanly once per map tab mount
   useEffect(() => {
@@ -550,7 +567,7 @@ export default function LiveTrackingPage() {
 
     const sessionsWithCoords = filteredSessions.filter(
       (s): s is LiveWorkerSession & { latest_latitude: number; latest_longitude: number } =>
-        s.latest_latitude != null && s.latest_longitude != null
+        s.consent_given && s.latest_latitude != null && s.latest_longitude != null
     );
 
     const statusFill = (s: LiveWorkerSession) => {
@@ -943,6 +960,20 @@ export default function LiveTrackingPage() {
             </select>
 
             <select
+              aria-label="Filter by campaign"
+              value={campaignFilter}
+              onChange={(e) => setCampaignFilter(e.target.value)}
+              className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] px-3 py-1.5 text-xs"
+            >
+              <option value="">All Campaigns</option>
+              {surveys.map((sv) => (
+                <option key={sv.id} value={sv.id}>
+                  {sv.title}
+                </option>
+              ))}
+            </select>
+
+            <select
               aria-label="Filter by team"
               value={teamFilter}
               onChange={(e) => setTeamFilter(e.target.value)}
@@ -1006,6 +1037,44 @@ export default function LiveTrackingPage() {
             >
               <Flame className="h-3.5 w-3.5 text-amber-500" />
               Heatmap
+            </button>
+
+            <button
+              type="button"
+              data-testid="admin-map-recenter"
+              onClick={() => {
+                const map = mapRef.current;
+                if (!map) return;
+                if (
+                  selectedSession?.latest_latitude != null &&
+                  selectedSession?.latest_longitude != null
+                ) {
+                  map.flyTo(
+                    [selectedSession.latest_latitude, selectedSession.latest_longitude],
+                    14,
+                    { duration: 0.5 }
+                  );
+                  return;
+                }
+                const pts = filteredSessions
+                  .filter(
+                    (s): s is LiveWorkerSession & {
+                      latest_latitude: number;
+                      latest_longitude: number;
+                    } => s.consent_given && s.latest_latitude != null && s.latest_longitude != null
+                  )
+                  .map((s) => [s.latest_latitude, s.latest_longitude] as [number, number]);
+                if (pts.length > 0) {
+                  map.fitBounds(L.latLngBounds(pts), { padding: [48, 48], maxZoom: 14 });
+                } else {
+                  map.setView([31.1471, 75.3412], 8);
+                }
+              }}
+              aria-label="Recenter tracking map"
+              title="Recenter map"
+              className="p-2 rounded-xl border border-[var(--ss-border)] hover:border-[var(--ss-accent)]"
+            >
+              <Crosshair className="h-4 w-4" />
             </button>
 
             <button
@@ -1115,10 +1184,32 @@ export default function LiveTrackingPage() {
                         />
                       </div>
                       <p className="opacity-80 truncate">
-                        {s.team_name ? `${s.team_name} · ` : ''}
-                        {s.district ? `${s.district} · ` : ''}
-                        {s.task_title || 'General Field Session'}
+                        {s.parent_campaign_title
+                          ? `${s.parent_campaign_title}${s.survey_title && s.survey_title !== s.parent_campaign_title ? ` (${s.survey_title})` : ''} · `
+                          : s.survey_title
+                            ? `${s.survey_title} · `
+                            : ''}
+                        {s.area_name || 'Unassigned Area'}
+                        {s.district ? ` (${s.district})` : ''}
                       </p>
+                      {s.task_title && (
+                        <p className="text-[11px] opacity-85 truncate capitalize">
+                          Task: {s.task_title}
+                          {s.task_status ? ` (${s.task_status.replace('_', ' ')})` : ''}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] opacity-80">
+                        <span>
+                          {s.status === 'active' && s.location_status === 'live' ? 'Online' : 'Offline'}
+                          {' · '}
+                          {s.last_updated_at
+                            ? `Last seen ${new Date(s.last_updated_at).toLocaleTimeString()}`
+                            : 'No ping yet'}
+                        </span>
+                        <span className="font-semibold">
+                          {s.completed_surveys_count} completed
+                        </span>
+                      </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono opacity-80">
                         <span>
                           {s.latest_latitude != null
@@ -1152,7 +1243,17 @@ export default function LiveTrackingPage() {
                     {selectedSession.worker_name} — Field Telemetry
                   </h2>
                   <p className="text-xs text-[var(--ss-text-muted)]">
-                    {selectedSession.worker_email} · Consent recorded:{' '}
+                    {selectedSession.worker_email}
+                    {selectedSession.parent_campaign_title
+                      ? ` · Main Campaign: ${selectedSession.parent_campaign_title}`
+                      : ''}
+                    {selectedSession.survey_title &&
+                    selectedSession.survey_title !== selectedSession.parent_campaign_title
+                      ? ` · Survey: ${selectedSession.survey_title}`
+                      : !selectedSession.parent_campaign_title && selectedSession.survey_title
+                        ? ` · Campaign: ${selectedSession.survey_title}`
+                        : ''}
+                    {' · '}Consent recorded:{' '}
                     {selectedSession.consent_timestamp
                       ? new Date(selectedSession.consent_timestamp).toLocaleString()
                       : 'Verified'}
@@ -1169,8 +1270,37 @@ export default function LiveTrackingPage() {
 
               <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
                 <div className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-3">
-                  <span className="text-[var(--ss-text-muted)]">Status</span>
-                  <p className="font-bold mt-1">
+                  <span className="text-[var(--ss-text-muted)]">Assigned Task</span>
+                  <p className="font-bold mt-1 truncate">
+                    {selectedSession.task_title || 'General Shift'}
+                  </p>
+                  <p className="text-[11px] text-[var(--ss-text-muted)] truncate mt-0.5">
+                    Main Campaign:{' '}
+                    {selectedSession.parent_campaign_title ||
+                      selectedSession.survey_title ||
+                      'Unassigned'}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-3">
+                  <span className="text-[var(--ss-text-muted)]">District / Constituency</span>
+                  <p className="font-bold mt-1 truncate">
+                    {selectedSession.district || 'Unassigned'}
+                    {selectedSession.constituency ? ` · ${selectedSession.constituency}` : ''}
+                  </p>
+                  <p className="text-[11px] text-[var(--ss-text-muted)] truncate mt-0.5">
+                    {selectedSession.area_name || 'No area'} ({selectedSession.completed_surveys_count} done)
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-3">
+                  <span className="text-[var(--ss-text-muted)] flex items-center gap-1">
+                    <Activity className="h-3.5 w-3.5" /> GPS Accuracy
+                  </span>
+                  <p className="font-bold font-mono mt-1">
+                    {selectedSession.latest_accuracy_meters != null
+                      ? `±${Math.round(selectedSession.latest_accuracy_meters)} m`
+                      : 'N/A'}
+                  </p>
+                  <p className="text-[11px] text-[var(--ss-text-muted)] mt-0.5">
                     {LOCATION_STATUS_LABELS[selectedSession.location_status]}
                   </p>
                 </div>
@@ -1195,28 +1325,11 @@ export default function LiveTrackingPage() {
                   </p>
                 </div>
                 <div className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-3">
-                  <span className="text-[var(--ss-text-muted)] flex items-center gap-1">
-                    <Activity className="h-3.5 w-3.5" /> Accuracy
-                  </span>
-                  <p className="font-bold font-mono mt-1">
-                    {selectedSession.latest_accuracy_meters != null
-                      ? `±${Math.round(selectedSession.latest_accuracy_meters)} m`
-                      : 'N/A'}
-                  </p>
-                </div>
-                <div className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-3">
                   <span className="text-[var(--ss-text-muted)]">Last Seen</span>
                   <p className="font-bold mt-1">
                     {selectedSession.last_updated_at
                       ? new Date(selectedSession.last_updated_at).toLocaleTimeString()
                       : 'Pending ping'}
-                  </p>
-                </div>
-                <div className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-3">
-                  <span className="text-[var(--ss-text-muted)]">Area / Progress</span>
-                  <p className="font-bold mt-1 truncate">
-                    {selectedSession.area_name || 'Unassigned'} (
-                    {selectedSession.completed_surveys_count} done)
                   </p>
                 </div>
               </div>

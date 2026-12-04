@@ -147,3 +147,416 @@ def test_login_request_accepts_local_and_normalizes_email() -> None:
     with pytest.raises(Exception):
         LoginRequest(email="invalid-email", password="secret")
 
+
+async def test_authenticate_user_enforces_expected_role_and_preserves_normal_login() -> None:
+    from app.models.auth import RefreshToken, UserSession
+    from app.services import auth_service
+
+    now = datetime.now(timezone.utc)
+    pw_hash = hash_password("TestPass!2026")
+    worker = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="worker.qa@surveysphere.local",
+        full_name="QA Worker",
+        phone=None,
+        avatar_url=None,
+        password_hash=pw_hash,
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+        can_create_survey_drafts=False,
+        last_login_at=None,
+        created_at=now,
+    )
+    added: list[object] = []
+
+    class FakeAuthDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM users" in sql:
+                return worker
+            return None
+
+        def add(self, obj):
+            if isinstance(obj, UserSession):
+                obj.id = uuid.uuid4()
+            if isinstance(obj, RefreshToken):
+                obj.id = uuid.uuid4()
+            added.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    # Mismatched expected_role is rejected with 403 and no session is issued
+    with pytest.raises(HTTPException) as exc:
+        await auth_service.authenticate_user(
+            FakeAuthDB(),  # type: ignore[arg-type]
+            email="worker.qa@surveysphere.local",
+            password="TestPass!2026",
+            remember_me=False,
+            expected_role=ROLE_ADMIN,
+            ip_address="127.0.0.1",
+            user_agent="pytest",
+        )
+    assert exc.value.status_code == 403
+    assert not any(isinstance(o, UserSession) for o in added)
+
+    # Matching expected_role succeeds
+    res = await auth_service.authenticate_user(
+        FakeAuthDB(),  # type: ignore[arg-type]
+        email="worker.qa@surveysphere.local",
+        password="TestPass!2026",
+        remember_me=False,
+        expected_role=ROLE_FIELD_WORKER,
+        ip_address="127.0.0.1",
+        user_agent="pytest",
+    )
+    assert res.user.role == ROLE_FIELD_WORKER
+    assert res.access_token
+
+    # Normal login without expected_role still succeeds
+    res2 = await auth_service.authenticate_user(
+        FakeAuthDB(),  # type: ignore[arg-type]
+        email="worker.qa@surveysphere.local",
+        password="TestPass!2026",
+        remember_me=False,
+        ip_address="127.0.0.1",
+        user_agent="pytest",
+    )
+    assert res2.user.role == ROLE_FIELD_WORKER
+
+
+async def test_forgot_password_complete_flow_and_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models.auth import PasswordResetToken
+    from app.services import auth_service, email_service
+
+    now = datetime.now(timezone.utc)
+    old_hash = hash_password("OldPass!2026")
+    user = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="reset.qa@surveysphere.local",
+        password_hash=old_hash,
+        role=SimpleNamespace(name=ROLE_SUPERVISOR),
+        is_active=True,
+    )
+    tokens: list[PasswordResetToken] = []
+    sent_links: list[tuple[str, str]] = []
+
+    class FakeResetDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM users" in sql:
+                vals = list(stmt.compile().params.values())
+                if user.email in vals or user.id in vals:
+                    return user
+                return None
+            if "FROM password_reset_tokens" in sql:
+                vals = list(stmt.compile().params.values())
+                for t in reversed(tokens):
+                    if t.token_hash in vals:
+                        return t
+                return None
+            return None
+
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [])
+
+        async def execute(self, _stmt):
+            return None
+
+        def add(self, obj):
+            if isinstance(obj, PasswordResetToken):
+                obj.id = uuid.uuid4()
+                tokens.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    async def fake_send_email(recipient: str, link: str) -> bool:
+        sent_links.append((recipient, link))
+        return True
+
+    monkeypatch.setattr(auth_service, "send_password_reset_email", fake_send_email)
+
+    db = FakeResetDB()
+
+    # 1. Unregistered email returns silently without creating token
+    await auth_service.request_password_reset(
+        db, email="unknown@surveysphere.local", ip_address="127.0.0.1"  # type: ignore[arg-type]
+    )
+    assert len(tokens) == 0
+    assert len(sent_links) == 0
+
+    # 2. Registered email creates hashed token and sends link
+    await auth_service.request_password_reset(
+        db, email="reset.qa@surveysphere.local", ip_address="127.0.0.1"  # type: ignore[arg-type]
+    )
+    assert len(tokens) == 1
+    assert len(sent_links) == 1
+    raw_token = sent_links[0][1].split("token=")[-1]
+    assert tokens[0].token_hash == hash_token(raw_token)
+    assert tokens[0].token_hash != raw_token
+
+    # 3. Email delivery failure handled gracefully (no exception)
+    async def failing_send_email(_recipient: str, _link: str) -> bool:
+        return False
+
+    monkeypatch.setattr(auth_service, "send_password_reset_email", failing_send_email)
+    await auth_service.request_password_reset(
+        db, email="reset.qa@surveysphere.local", ip_address="127.0.0.2"  # type: ignore[arg-type]
+    )
+    assert len(tokens) == 2
+
+    # Reset real email_service failure path directly
+    monkeypatch.setattr(email_service.settings, "SMTP_ENABLED", True)
+    monkeypatch.setattr(email_service.settings, "SMTP_HOST", "127.0.0.1")
+
+    async def raise_smtp(*_args, **_kwargs):
+        raise OSError("SMTP unreachable")
+
+    monkeypatch.setattr(email_service.aiosmtplib, "send", raise_smtp)
+    assert await email_service.send_password_reset_email("x@example.com", "https://app/reset") is False
+
+    # 4. Invalid token rejected
+    with pytest.raises(HTTPException) as exc_invalid:
+        await auth_service.reset_password_with_token(
+            db, raw_token="invalid-token", new_password="NewPass!2026", ip_address="127.0.0.1"  # type: ignore[arg-type]
+        )
+    assert exc_invalid.value.status_code == 400
+
+    # 5. Expired token rejected
+    expired_raw = "expired-raw-token"
+    tokens.append(
+        PasswordResetToken(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            token_hash=hash_token(expired_raw),
+            expires_at=now - timedelta(minutes=5),
+            used_at=None,
+        )
+    )
+    with pytest.raises(HTTPException) as exc_expired:
+        await auth_service.reset_password_with_token(
+            db, raw_token=expired_raw, new_password="NewPass!2026", ip_address="127.0.0.1"  # type: ignore[arg-type]
+        )
+    assert exc_expired.value.status_code == 400
+
+    # 6. Valid token resets password, rejects old password, accepts new password
+    valid_raw = "valid-latest-token"
+    tokens.append(
+        PasswordResetToken(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            token_hash=hash_token(valid_raw),
+            expires_at=now + timedelta(minutes=20),
+            used_at=None,
+        )
+    )
+    await auth_service.reset_password_with_token(
+        db, raw_token=valid_raw, new_password="NewPass!2026", ip_address="127.0.0.1"  # type: ignore[arg-type]
+    )
+    assert verify_password("OldPass!2026", user.password_hash) is False
+    assert verify_password("NewPass!2026", user.password_hash) is True
+
+    # 7. Reused token rejected
+    with pytest.raises(HTTPException) as exc_reused:
+        await auth_service.reset_password_with_token(
+            db, raw_token=valid_raw, new_password="AnotherPass!2026", ip_address="127.0.0.1"  # type: ignore[arg-type]
+        )
+    assert exc_reused.value.status_code == 400
+
+
+async def test_public_registration_blocks_admin_supervisor_and_verifies_worker_email(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models.auth import PasswordResetToken, RefreshToken, UserSession
+    from app.models.rbac import Role
+    from app.models.user import User
+    from app.schemas.auth import RegisterRequest
+    from app.services import auth_service
+
+    worker_role = Role(id=uuid.uuid4(), name=ROLE_FIELD_WORKER)
+    users_store: list[User] = []
+    tokens_store: list[PasswordResetToken] = []
+    sent_verifications: list[str] = []
+
+    class FakeRegDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            vals = list(stmt.compile().params.values())
+            if "FROM users" in sql:
+                for u in users_store:
+                    if u.email in vals or u.id in vals:
+                        return u
+                return None
+            if "FROM roles" in sql:
+                return worker_role
+            if "FROM password_reset_tokens" in sql:
+                for t in reversed(tokens_store):
+                    if t.token_hash in vals:
+                        return t
+                return None
+            return None
+
+        async def execute(self, _stmt):
+            return None
+
+        def add(self, obj):
+            if isinstance(obj, User):
+                obj.id = uuid.uuid4()
+                obj.role = worker_role
+                users_store.append(obj)
+            elif isinstance(obj, PasswordResetToken):
+                obj.id = uuid.uuid4()
+                tokens_store.append(obj)
+            elif isinstance(obj, (UserSession, RefreshToken)):
+                obj.id = uuid.uuid4()
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    async def fake_send_verify(**kwargs):
+        sent_verifications.append(kwargs["verification_link"])
+        return True, None
+
+    monkeypatch.setattr(auth_service, "send_registration_verification_email", fake_send_verify)
+    db = FakeRegDB()
+
+    # Admin & Supervisor public self-registration must be blocked
+    with pytest.raises(HTTPException) as exc_admin:
+        await auth_service.register_user(
+            db,  # type: ignore[arg-type]
+            payload=RegisterRequest(
+                role="admin",
+                full_name="Unauthorized Admin",
+                email="fakeadmin@gmail.com",
+                password="StrongPass!2026",
+            ),
+            ip_address="127.0.0.1",
+        )
+    assert exc_admin.value.status_code == 403
+
+    with pytest.raises(HTTPException) as exc_sup:
+        await auth_service.register_user(
+            db,  # type: ignore[arg-type]
+            payload=RegisterRequest(
+                role="supervisor",
+                full_name="Unauthorized Sup",
+                email="fakesup@gmail.com",
+                password="StrongPass!2026",
+            ),
+            ip_address="127.0.0.1",
+        )
+    assert exc_sup.value.status_code == 403
+
+    # Field Worker registration creates active user immediately without requiring email verification
+    res = await auth_service.register_user(
+        db,  # type: ignore[arg-type]
+        payload=RegisterRequest(
+            role="field_worker",
+            full_name="Real Worker",
+            email="real.worker@gmail.com",
+            phone="+919876543210",
+            password="StrongPass!2026",
+        ),
+        ip_address="127.0.0.1",
+    )
+    assert res.role == ROLE_FIELD_WORKER
+    assert res.requires_email_verification is False
+    assert users_store[0].is_active is True
+
+    # Newly registered Field Worker can log in immediately
+    users_store[0].last_login_at = None
+    users_store[0].created_at = datetime.now(timezone.utc)
+    users_store[0].can_create_survey_drafts = False
+    users_store[0].avatar_url = None
+    immediate_login = await auth_service.authenticate_user(
+        db,  # type: ignore[arg-type]
+        email="real.worker@gmail.com",
+        password="StrongPass!2026",
+        remember_me=False,
+        expected_role=ROLE_FIELD_WORKER,
+        ip_address="127.0.0.1",
+        user_agent="pytest",
+    )
+    assert immediate_login.user.email == "real.worker@gmail.com"
+    assert immediate_login.user.role == ROLE_FIELD_WORKER
+    assert immediate_login.access_token
+
+    # Duplicate email rejected
+    with pytest.raises(HTTPException) as exc_dup:
+        await auth_service.register_user(
+            db,  # type: ignore[arg-type]
+            payload=RegisterRequest(
+                role="field_worker",
+                full_name="Dup Worker",
+                email="REAL.WORKER@gmail.com",
+                password="StrongPass!2026",
+            ),
+            ip_address="127.0.0.1",
+        )
+    assert exc_dup.value.status_code == 409
+
+    # Verification token helper still validates invalid, expired, valid, and reused tokens
+    with pytest.raises(HTTPException) as exc_invalid_tok:
+        await auth_service.verify_email_token(
+            db, raw_token="invalid-verification-token", ip_address="127.0.0.1"  # type: ignore[arg-type]
+        )
+    assert exc_invalid_tok.value.status_code == 400
+
+    expired_verify_raw = "expired-verify-token"
+    tokens_store.append(
+        PasswordResetToken(
+            id=uuid.uuid4(),
+            user_id=users_store[0].id,
+            token_hash=hash_token(expired_verify_raw),
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=10),
+            used_at=None,
+        )
+    )
+    with pytest.raises(HTTPException) as exc_expired_tok:
+        await auth_service.verify_email_token(
+            db, raw_token=expired_verify_raw, ip_address="127.0.0.1"  # type: ignore[arg-type]
+        )
+    assert exc_expired_tok.value.status_code == 400
+
+    valid_verify_raw = "valid-verify-token-123"
+    tokens_store.append(
+        PasswordResetToken(
+            id=uuid.uuid4(),
+            user_id=users_store[0].id,
+            token_hash=hash_token(valid_verify_raw),
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+            used_at=None,
+        )
+    )
+    await auth_service.verify_email_token(
+        db, raw_token=valid_verify_raw, ip_address="127.0.0.1"  # type: ignore[arg-type]
+    )
+    assert users_store[0].is_active is True
+
+    with pytest.raises(HTTPException) as exc_reuse:
+        await auth_service.verify_email_token(
+            db, raw_token=valid_verify_raw, ip_address="127.0.0.1"  # type: ignore[arg-type]
+        )
+    assert exc_reuse.value.status_code == 400
+

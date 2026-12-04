@@ -42,6 +42,12 @@ class Survey(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         nullable=True,
         index=True,
     )
+    parent_survey_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("surveys.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     target_audience: Mapped[str | None] = mapped_column(String(255), nullable=True)
     objective: Mapped[str | None] = mapped_column(Text, nullable=True)
     instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -58,6 +64,9 @@ class Survey(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     category: Mapped["SurveyCategory | None"] = relationship("SurveyCategory", lazy="selectin")
+    parent_survey: Mapped["Survey | None"] = relationship(
+        "Survey", remote_side="Survey.id", lazy="selectin"
+    )
     versions: Mapped[list["SurveyVersion"]] = relationship(
         "SurveyVersion",
         back_populates="survey",

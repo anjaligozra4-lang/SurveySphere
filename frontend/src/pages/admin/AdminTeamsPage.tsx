@@ -3,12 +3,16 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRightLeft,
   Loader2,
+  Mail,
   Plus,
+  RefreshCw,
+  Search,
   UserCheck,
   UserMinus,
   UserPlus,
   UserX,
   UsersRound,
+  XCircle,
 } from 'lucide-react';
 import { apiFetch, ApiError } from '@/api/client';
 import type { UserSummary } from '@/types/auth';
@@ -34,6 +38,24 @@ interface TeamDetail extends TeamSummary {
   members: TeamMember[];
 }
 
+interface WorkerInvitation {
+  user_id: string;
+  full_name: string;
+  email: string;
+  phone: string | null;
+  team_id: string | null;
+  team_name: string | null;
+  supervisor_name: string | null;
+  is_active: boolean;
+  invitation_status: 'pending' | 'accepted' | 'expired' | 'failed' | 'cancelled';
+  expires_at: string | null;
+  email_sent: boolean;
+  email_error: string | null;
+  assigned_tasks_count?: number;
+  assigned_campaigns?: string[];
+  created_at: string;
+}
+
 export default function AdminTeamsPage() {
   const queryClient = useQueryClient();
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
@@ -44,12 +66,24 @@ export default function AdminTeamsPage() {
   const [addWorkerId, setAddWorkerId] = useState('');
   const [transferWorkerId, setTransferWorkerId] = useState('');
   const [transferTargetId, setTransferTargetId] = useState('');
+  const [showInviteForm, setShowInviteForm] = useState(false);
+  const [inviteName, setInviteName] = useState('');
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [invitePhone, setInvitePhone] = useState('');
+  const [inviteTeamId, setInviteTeamId] = useState('');
+  const [inviteSupervisorId, setInviteSupervisorId] = useState('');
+  const [workerSearch, setWorkerSearch] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const { data: teams = [], isLoading } = useQuery({
     queryKey: ['teams'],
     queryFn: () => apiFetch<TeamSummary[]>('/teams'),
+  });
+
+  const { data: invitations = [] } = useQuery({
+    queryKey: ['worker-invitations'],
+    queryFn: () => apiFetch<WorkerInvitation[]>('/users/workers/invitations'),
   });
 
   const { data: usersData } = useQuery({
@@ -65,6 +99,125 @@ export default function AdminTeamsPage() {
   );
 
   const activeTeamId = selectedTeamId ?? teams[0]?.id ?? null;
+
+  const inviteWorker = useMutation({
+    mutationFn: () =>
+      apiFetch<WorkerInvitation>('/users/workers/invite', {
+        method: 'POST',
+        body: JSON.stringify({
+          full_name: inviteName.trim(),
+          email: inviteEmail.trim(),
+          phone: invitePhone.trim() || null,
+          team_id: (inviteTeamId || activeTeamId) || null,
+          supervisor_id: inviteSupervisorId || null,
+          send_invitation_email: true,
+        }),
+      }),
+    onSuccess: (created) => {
+      setInviteName('');
+      setInviteEmail('');
+      setInvitePhone('');
+      setInviteSupervisorId('');
+      setShowInviteForm(false);
+      if (created.email_sent) {
+        setMsg(`Invitation email sent to ${created.email}.`);
+        setErrMsg(null);
+      } else {
+        setMsg(null);
+        setErrMsg(
+          `Worker record created for ${created.email}, but email delivery failed (${created.email_error ?? 'SMTP unavailable'}). Use Resend once SMTP is ready.`
+        );
+      }
+      queryClient.invalidateQueries({ queryKey: ['worker-invitations'] });
+      queryClient.invalidateQueries({ queryKey: ['teams'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-users-all'] });
+      queryClient.invalidateQueries({ queryKey: ['assignable-field-workers'] });
+    },
+    onError: (err) => {
+      setMsg(null);
+      setErrMsg(err instanceof ApiError ? err.message : 'Unable to invite field worker');
+    },
+  });
+
+  const resendInvitation = useMutation({
+    mutationFn: (userId: string) =>
+      apiFetch<WorkerInvitation>(`/users/workers/${userId}/resend-invitation`, {
+        method: 'POST',
+      }),
+    onSuccess: (res) => {
+      if (res.email_sent) {
+        setMsg(`Invitation re-sent to ${res.email}.`);
+        setErrMsg(null);
+      } else {
+        setMsg(null);
+        setErrMsg(`Resend failed for ${res.email}: ${res.email_error ?? 'SMTP error'}`);
+      }
+      queryClient.invalidateQueries({ queryKey: ['worker-invitations'] });
+    },
+    onError: (err) => {
+      setMsg(null);
+      setErrMsg(err instanceof ApiError ? err.message : 'Unable to resend invitation');
+    },
+  });
+
+  const cancelInvitation = useMutation({
+    mutationFn: (userId: string) =>
+      apiFetch<WorkerInvitation>(`/users/workers/${userId}/cancel-invitation`, {
+        method: 'POST',
+      }),
+    onSuccess: (res) => {
+      setMsg(`Invitation cancelled for ${res.email}.`);
+      setErrMsg(null);
+      queryClient.invalidateQueries({ queryKey: ['worker-invitations'] });
+    },
+    onError: (err) => {
+      setMsg(null);
+      setErrMsg(err instanceof ApiError ? err.message : 'Unable to cancel invitation');
+    },
+  });
+
+  const toggleWorkerAccount = useMutation({
+    mutationFn: ({ userId, active }: { userId: string; active: boolean }) =>
+      apiFetch(`/users/${userId}/${active ? 'deactivate' : 'activate'}`, { method: 'POST' }),
+    onSuccess: () => {
+      setMsg('Worker account status updated.');
+      setErrMsg(null);
+      queryClient.invalidateQueries({ queryKey: ['worker-invitations'] });
+      queryClient.invalidateQueries({ queryKey: ['admin-users-all'] });
+      queryClient.invalidateQueries({ queryKey: ['assignable-field-workers'] });
+    },
+    onError: (err) => {
+      setMsg(null);
+      setErrMsg(err instanceof ApiError ? err.message : 'Unable to update worker status');
+    },
+  });
+
+  const assignRegisteredWorkerToTeam = useMutation({
+    mutationFn: ({ teamId, userId }: { teamId: string; userId: string }) =>
+      apiFetch<TeamDetail>(`/teams/${teamId}/members`, {
+        method: 'POST',
+        body: JSON.stringify({ user_id: userId }),
+      }),
+    onSuccess: (updated) => {
+      setMsg(`Assigned worker to ${updated.name}.`);
+      setErrMsg(null);
+      queryClient.setQueryData(['team-detail', updated.id], updated);
+      queryClient.invalidateQueries({ queryKey: ['worker-invitations'] });
+      queryClient.invalidateQueries({ queryKey: ['teams'] });
+    },
+    onError: (err) => {
+      setMsg(null);
+      setErrMsg(err instanceof ApiError ? err.message : 'Unable to assign worker to team');
+    },
+  });
+
+  const filteredDirectoryWorkers = invitations.filter((inv) => {
+    const q = workerSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      inv.full_name.toLowerCase().includes(q) || inv.email.toLowerCase().includes(q)
+    );
+  });
 
   const { data: teamDetail } = useQuery({
     queryKey: ['team-detail', activeTeamId],
@@ -555,6 +708,239 @@ export default function AdminTeamsPage() {
               Select a team to view and manage members.
             </div>
           )}
+
+          {/* Invite New Field Worker (Real Email Onboarding) */}
+          <div className="rounded-2xl border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-bold text-base flex items-center gap-2">
+                  <Mail className="h-4 w-4 text-[var(--ss-accent)]" />
+                  Field Worker Email Onboarding
+                </h2>
+                <p className="text-xs text-[var(--ss-text-muted)]">
+                  Invite real field workers using their Gmail or organization email. They set their
+                  own password via a single-use activation link.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setInviteTeamId(activeTeamId ?? '');
+                  setShowInviteForm((p) => !p);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3.5 py-2 text-xs font-bold"
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                Invite New Field Worker
+              </button>
+            </div>
+
+            {showInviteForm && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  inviteWorker.mutate();
+                }}
+                className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-4 grid sm:grid-cols-2 gap-3 text-xs"
+              >
+                <div>
+                  <label className="block font-semibold uppercase mb-1">Full Name</label>
+                  <input
+                    required
+                    value={inviteName}
+                    onChange={(e) => setInviteName(e.target.value)}
+                    placeholder="e.g. Gurpreet Singh"
+                    className="w-full rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold uppercase mb-1">
+                    Original Email Address
+                  </label>
+                  <input
+                    required
+                    type="email"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder="worker@gmail.com"
+                    className="w-full rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold uppercase mb-1">
+                    Phone Number (Optional)
+                  </label>
+                  <input
+                    value={invitePhone}
+                    onChange={(e) => setInvitePhone(e.target.value)}
+                    placeholder="+91 98765 43210"
+                    className="w-full rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold uppercase mb-1">Regional Team</label>
+                  <select
+                    value={inviteTeamId}
+                    onChange={(e) => setInviteTeamId(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] px-3 py-2 text-sm"
+                  >
+                    <option value="">No team yet</option>
+                    {teams.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold uppercase mb-1">
+                    Assigned Supervisor (Optional)
+                  </label>
+                  <select
+                    value={inviteSupervisorId}
+                    onChange={(e) => setInviteSupervisorId(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] px-3 py-2 text-sm"
+                  >
+                    <option value="">Use selected team supervisor</option>
+                    {supervisors.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.full_name} ({s.email})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2 flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowInviteForm(false)}
+                    className="rounded-lg border border-[var(--ss-border)] px-3.5 py-2 font-semibold"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={inviteWorker.isPending}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-4 py-2 font-bold disabled:opacity-50"
+                  >
+                    {inviteWorker.isPending ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Mail className="h-3.5 w-3.5" />
+                    )}
+                    Send Activation Invitation
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {invitations.length > 0 && (
+              <div className="space-y-3">
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 text-[var(--ss-text-muted)] absolute left-3 top-2.5" />
+                  <input
+                    value={workerSearch}
+                    onChange={(e) => setWorkerSearch(e.target.value)}
+                    placeholder="Search registered workers by name or email..."
+                    className="w-full rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] pl-9 pr-3 py-2 text-xs"
+                  />
+                </div>
+                {filteredDirectoryWorkers.map((inv) => (
+                  <div
+                    key={inv.user_id}
+                    className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-sm">{inv.full_name}</span>
+                        <span className="rounded-full bg-[var(--ss-accent-soft)] px-2 py-0.5 font-semibold capitalize">
+                          {inv.invitation_status === 'accepted' ? 'Verified' : inv.invitation_status}
+                        </span>
+                        <span className="text-[var(--ss-text-muted)]">
+                          {inv.is_active ? 'Account Active' : 'Pending Activation'}
+                        </span>
+                      </div>
+                      <p className="text-[var(--ss-text-muted)] mt-0.5">
+                        {inv.email}
+                        {inv.team_name ? ` · Team: ${inv.team_name}` : ' · No team assigned'}
+                        {inv.supervisor_name ? ` · Supervisor: ${inv.supervisor_name}` : ''}
+                        {typeof inv.assigned_tasks_count === 'number'
+                          ? ` · Tasks: ${inv.assigned_tasks_count}`
+                          : ''}
+                      </p>
+                      {inv.assigned_campaigns && inv.assigned_campaigns.length > 0 && (
+                        <p className="text-[11px] text-[var(--ss-text-muted)] mt-0.5">
+                          Campaigns: {inv.assigned_campaigns.join(', ')}
+                        </p>
+                      )}
+                      {inv.email_error && !inv.email_sent && (
+                        <p className="text-[#E06E5B] mt-0.5">{inv.email_error}</p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {inv.is_active && activeTeamId && inv.team_id !== activeTeamId && (
+                        <button
+                          type="button"
+                          disabled={assignRegisteredWorkerToTeam.isPending}
+                          onClick={() =>
+                            assignRegisteredWorkerToTeam.mutate({
+                              teamId: activeTeamId,
+                              userId: inv.user_id,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-2.5 py-1.5 font-bold"
+                        >
+                          <UserPlus className="h-3 w-3" />
+                          Assign to Team
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={toggleWorkerAccount.isPending}
+                        onClick={() => {
+                          const action = inv.is_active ? 'deactivate' : 'activate';
+                          if (
+                            window.confirm(
+                              `Are you sure you want to ${action} ${inv.full_name} (${inv.email})?`
+                            )
+                          ) {
+                            toggleWorkerAccount.mutate({
+                              userId: inv.user_id,
+                              active: inv.is_active,
+                            });
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--ss-border)] px-2.5 py-1.5 font-semibold"
+                      >
+                        {inv.is_active ? 'Deactivate' : 'Activate'}
+                      </button>
+                      {!inv.is_active && inv.invitation_status !== 'cancelled' && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={resendInvitation.isPending}
+                            onClick={() => resendInvitation.mutate(inv.user_id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--ss-border)] px-2.5 py-1.5 font-semibold hover:border-[var(--ss-accent)]"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            Resend
+                          </button>
+                          <button
+                            type="button"
+                            disabled={cancelInvitation.isPending}
+                            onClick={() => cancelInvitation.mutate(inv.user_id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[var(--ss-border)] px-2.5 py-1.5 font-semibold text-[#E06E5B]"
+                          >
+                            <XCircle className="h-3 w-3" />
+                            Cancel
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

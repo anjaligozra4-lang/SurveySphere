@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { HelpCircle, MapPin, Play } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { apiFetch, ApiError } from '@/api/client';
+import { WorkerTrackingBanner } from '@/components/WorkerTrackingBanner';
 import type { TaskSummary } from '@/types/task';
 
 export default function WorkerTasksPage() {
@@ -12,7 +13,13 @@ export default function WorkerTasksPage() {
   const [helpText, setHelpText] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
 
-  const { data: tasks = [], isLoading } = useQuery({
+  const {
+    data: tasks = [],
+    isLoading,
+    isError: isTasksError,
+    error: tasksError,
+    refetch: refetchTasks,
+  } = useQuery({
     queryKey: ['worker-tasks'],
     queryFn: () => apiFetch<TaskSummary[]>('/tasks'),
   });
@@ -44,6 +51,8 @@ export default function WorkerTasksPage() {
         <p className="text-sm opacity-75">Accept tasks, review survey zones, and start collection.</p>
       </div>
 
+      <WorkerTrackingBanner />
+
       {msg && (
         <div className="rounded-xl bg-[#B9F12F] text-[#0B3048] px-4 py-3 text-sm font-semibold">
           {msg}
@@ -52,6 +61,19 @@ export default function WorkerTasksPage() {
 
       {isLoading ? (
         <p className="text-sm opacity-70">Loading your tasks...</p>
+      ) : isTasksError ? (
+        <div className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 flex items-center justify-between gap-3 text-sm">
+          <span>
+            {tasksError instanceof ApiError ? tasksError.message : 'Unable to load your tasks.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => void refetchTasks()}
+            className="rounded-lg bg-[#0B3048] text-[#B9F12F] px-3 py-1.5 text-xs font-bold"
+          >
+            Retry
+          </button>
+        </div>
       ) : tasks.length === 0 ? (
         <div className="rounded-2xl border border-[#0B3048]/15 p-8 text-center text-sm opacity-75">
           No tasks assigned to you yet.
@@ -66,7 +88,10 @@ export default function WorkerTasksPage() {
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h2 className="font-bold">{t.title}</h2>
-                  <p className="text-xs opacity-75">{t.survey_title}</p>
+                  <p className="text-xs opacity-75">
+                    {t.parent_campaign_title ? `Campaign: ${t.parent_campaign_title} · ` : ''}
+                    {t.survey_title}
+                  </p>
                 </div>
                 <span className="rounded-full bg-[#B9F12F] text-[#0B3048] px-2.5 py-0.5 text-xs font-bold capitalize">
                   {t.status.replace('_', ' ')}
@@ -75,10 +100,18 @@ export default function WorkerTasksPage() {
 
               {t.instructions && <p className="text-xs opacity-80">{t.instructions}</p>}
 
-              {t.location_name && (
-                <div className="text-xs flex items-center gap-1.5 opacity-75">
-                  <MapPin className="h-3.5 w-3.5" />
-                  <span>{t.location_name}</span>
+              {(t.location_name || t.location_district || t.location_constituency || t.deadline) && (
+                <div className="text-xs flex flex-wrap items-center gap-x-3 gap-y-1 opacity-75">
+                  {(t.location_name || t.location_district || t.location_constituency) && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <MapPin className="h-3.5 w-3.5" />
+                      {[t.location_name, t.location_constituency, t.location_district]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  )}
+                  <span className="capitalize">Priority: {t.priority}</span>
+                  {t.deadline && <span>Due: {new Date(t.deadline).toLocaleString()}</span>}
                 </div>
               )}
 

@@ -6,11 +6,12 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.permissions import ROLE_ADMIN, ROLE_SUPERVISOR
+from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR
 from app.core.security import generate_secure_token, hash_password, hash_token
 from app.models.audit import AuditLog
 from app.models.auth import PasswordResetToken, RefreshToken, UserSession
 from app.models.rbac import Role
+from app.models.team import Team, TeamMember
 from app.models.user import User
 from app.schemas.auth import UserSummary
 from app.schemas.users import (
@@ -20,10 +21,12 @@ from app.schemas.users import (
     UserListResponse,
     UserResetAccessRequest,
     UserUpdateRequest,
+    WorkerInvitationOut,
+    WorkerInviteRequest,
 )
 from app.services.audit_service import record_audit_log
 from app.services.auth_service import to_user_summary
-from app.services.email_service import send_password_reset_email
+from app.services.email_service import send_password_reset_email, send_worker_invitation_email
 
 settings = get_settings()
 
@@ -376,4 +379,374 @@ async def get_user_activity(db: AsyncSession, user_id: uuid.UUID) -> UserActivit
             )
             for log in logs
         ],
+    )
+
+
+async def _resolve_team_and_supervisor(
+    db: AsyncSession,
+    *,
+    team_id: uuid.UUID | None,
+    supervisor_id: uuid.UUID | None,
+) -> tuple[Team | None, str | None]:
+    team = None
+    sup_name: str | None = None
+    if team_id is not None:
+        team = await db.scalar(select(Team).where(Team.id == team_id))
+        if team is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team not found")
+        if team.supervisor:
+            sup_name = team.supervisor.full_name
+    if supervisor_id is not None:
+        sup = await db.scalar(
+            select(User).where(User.id == supervisor_id, User.deleted_at.is_(None))
+        )
+        if sup is None or sup.role is None or sup.role.name != ROLE_SUPERVISOR:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Assigned supervisor must be an active Supervisor",
+            )
+        sup_name = sup.full_name
+    return team, sup_name
+
+
+async def invite_field_worker(
+    db: AsyncSession,
+    *,
+    payload: WorkerInviteRequest,
+    actor: User,
+    ip_address: str | None,
+) -> WorkerInvitationOut:
+    normalized_email = payload.email.strip().lower()
+    existing = await db.scalar(select(User).where(User.email == normalized_email))
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A user with this email already exists",
+        )
+
+    worker_role = await db.scalar(select(Role).where(Role.name == ROLE_FIELD_WORKER))
+    if worker_role is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Field Worker role is not configured",
+        )
+
+    team, sup_name = await _resolve_team_and_supervisor(
+        db, team_id=payload.team_id, supervisor_id=payload.supervisor_id
+    )
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(hours=48)
+    user = User(
+        role_id=worker_role.id,
+        email=normalized_email,
+        password_hash=hash_password(generate_secure_token(32)),
+        full_name=payload.full_name.strip(),
+        phone=payload.phone.strip() if payload.phone else None,
+        is_active=False,
+        can_create_survey_drafts=False,
+    )
+    db.add(user)
+    await db.flush()
+
+    if team is not None:
+        db.add(TeamMember(team_id=team.id, user_id=user.id, is_active=False))
+
+    raw_token = generate_secure_token(32)
+    db.add(
+        PasswordResetToken(
+            user_id=user.id,
+            token_hash=hash_token(raw_token),
+            expires_at=expires_at,
+        )
+    )
+
+    email_sent = False
+    email_error: str | None = None
+    if payload.send_invitation_email:
+        activation_link = f"{settings.FRONTEND_URL.rstrip('/')}/reset-password?token={raw_token}"
+        email_sent, email_error = await send_worker_invitation_email(
+            recipient_email=normalized_email,
+            worker_name=user.full_name,
+            activation_link=activation_link,
+            team_name=team.name if team else None,
+            supervisor_name=sup_name,
+            expires_hours=48,
+        )
+
+    inv_status = "pending" if email_sent or not payload.send_invitation_email else "failed"
+    await record_audit_log(
+        db,
+        actor_id=actor.id,
+        action="users.worker_invited",
+        resource_type="user",
+        resource_id=str(user.id),
+        metadata={
+            "email": normalized_email,
+            "team_id": str(team.id) if team else None,
+            "team_name": team.name if team else None,
+            "supervisor_name": sup_name,
+            "email_sent": email_sent,
+            "email_error": email_error,
+        },
+        ip_address=ip_address,
+    )
+    await db.commit()
+    await db.refresh(user)
+
+    return WorkerInvitationOut(
+        user_id=user.id,
+        full_name=user.full_name,
+        email=user.email,
+        phone=user.phone,
+        team_id=team.id if team else None,
+        team_name=team.name if team else None,
+        supervisor_name=sup_name,
+        is_active=user.is_active,
+        invitation_status=inv_status,  # type: ignore[arg-type]
+        expires_at=expires_at,
+        email_sent=email_sent,
+        email_error=email_error,
+        created_at=user.created_at,
+    )
+
+
+async def list_worker_invitations(db: AsyncSession) -> list[WorkerInvitationOut]:
+    worker_role = await db.scalar(select(Role).where(Role.name == ROLE_FIELD_WORKER))
+    if worker_role is None:
+        return []
+
+    workers = list(
+        (
+            await db.scalars(
+                select(User)
+                .where(User.role_id == worker_role.id, User.deleted_at.is_(None))
+                .order_by(User.created_at.desc())
+                .limit(200)
+            )
+        ).all()
+    )
+    now = datetime.now(timezone.utc)
+    results: list[WorkerInvitationOut] = []
+
+    for w in workers:
+        latest_invite_log = await db.scalar(
+            select(AuditLog)
+            .where(
+                AuditLog.resource_type == "user",
+                AuditLog.resource_id == str(w.id),
+                AuditLog.action.in_(
+                    [
+                        "users.worker_invited",
+                        "users.worker_invitation_cancelled",
+                        "auth.worker_registered",
+                        "auth.email_verified",
+                    ]
+                ),
+            )
+            .order_by(AuditLog.created_at.desc())
+        )
+
+        membership = await db.scalar(
+            select(TeamMember).where(TeamMember.user_id == w.id).order_by(TeamMember.id.desc())
+        )
+        team = (
+            await db.scalar(select(Team).where(Team.id == membership.team_id))
+            if membership
+            else None
+        )
+        meta = latest_invite_log.metadata_json if latest_invite_log and isinstance(latest_invite_log.metadata_json, dict) else {}
+        team_name = team.name if team else meta.get("team_name")
+        sup_name = (
+            team.supervisor.full_name
+            if team and team.supervisor
+            else meta.get("supervisor_name")
+        )
+        latest_token = await db.scalar(
+            select(PasswordResetToken)
+            .where(PasswordResetToken.user_id == w.id)
+            .order_by(PasswordResetToken.created_at.desc())
+        )
+        email_sent = bool(meta.get("email_sent", False))
+        email_error = meta.get("email_error")
+
+        if w.is_active:
+            inv_status = "accepted"
+        elif latest_invite_log and latest_invite_log.action == "users.worker_invitation_cancelled":
+            inv_status = "cancelled"
+        elif email_error and not email_sent:
+            inv_status = "failed"
+        elif latest_token is None or latest_token.used_at is not None or latest_token.expires_at <= now:
+            inv_status = "expired"
+        else:
+            inv_status = "pending"
+
+        from app.models.task import Task
+
+        worker_tasks = list(
+            (
+                await db.scalars(
+                    select(Task).where(Task.assigned_to_id == w.id).order_by(Task.created_at.desc())
+                )
+            ).all()
+        )
+        campaigns = list(
+            dict.fromkeys(
+                (t.parent_campaign.title if getattr(t, "parent_campaign", None) else t.survey.title)
+                for t in worker_tasks
+                if getattr(t, "survey", None) or getattr(t, "parent_campaign", None)
+            )
+        )
+
+        results.append(
+            WorkerInvitationOut(
+                user_id=w.id,
+                full_name=w.full_name,
+                email=w.email,
+                phone=w.phone,
+                team_id=team.id if team else None,
+                team_name=team_name,
+                supervisor_name=sup_name,
+                is_active=w.is_active,
+                invitation_status=inv_status,  # type: ignore[arg-type]
+                expires_at=latest_token.expires_at if latest_token else None,
+                email_sent=email_sent,
+                email_error=email_error,
+                assigned_tasks_count=len(worker_tasks),
+                assigned_campaigns=campaigns,
+                created_at=w.created_at,
+            )
+        )
+    return results
+
+
+async def resend_worker_invitation(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    actor: User,
+    ip_address: str | None,
+) -> WorkerInvitationOut:
+    user = await get_user_by_id(db, user_id)
+    if user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Worker account is already active",
+        )
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(hours=48)
+    await db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user.id, PasswordResetToken.used_at.is_(None))
+        .values(used_at=now)
+    )
+    raw_token = generate_secure_token(32)
+    db.add(
+        PasswordResetToken(
+            user_id=user.id,
+            token_hash=hash_token(raw_token),
+            expires_at=expires_at,
+        )
+    )
+
+    membership = await db.scalar(select(TeamMember).where(TeamMember.user_id == user.id))
+    team = await db.scalar(select(Team).where(Team.id == membership.team_id)) if membership else None
+    sup_name = team.supervisor.full_name if team and team.supervisor else None
+
+    activation_link = f"{settings.FRONTEND_URL.rstrip('/')}/reset-password?token={raw_token}"
+    email_sent, email_error = await send_worker_invitation_email(
+        recipient_email=user.email,
+        worker_name=user.full_name,
+        activation_link=activation_link,
+        team_name=team.name if team else None,
+        supervisor_name=sup_name,
+        expires_hours=48,
+    )
+    inv_status = "pending" if email_sent else "failed"
+    await record_audit_log(
+        db,
+        actor_id=actor.id,
+        action="users.worker_invited",
+        resource_type="user",
+        resource_id=str(user.id),
+        metadata={
+            "email": user.email,
+            "team_id": str(team.id) if team else None,
+            "team_name": team.name if team else None,
+            "supervisor_name": sup_name,
+            "email_sent": email_sent,
+            "email_error": email_error,
+            "resent": True,
+        },
+        ip_address=ip_address,
+    )
+    await db.commit()
+
+    return WorkerInvitationOut(
+        user_id=user.id,
+        full_name=user.full_name,
+        email=user.email,
+        phone=user.phone,
+        team_id=team.id if team else None,
+        team_name=team.name if team else None,
+        supervisor_name=sup_name,
+        is_active=user.is_active,
+        invitation_status=inv_status,  # type: ignore[arg-type]
+        expires_at=expires_at,
+        email_sent=email_sent,
+        email_error=email_error,
+        created_at=user.created_at,
+    )
+
+
+async def cancel_worker_invitation(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    actor: User,
+    ip_address: str | None,
+) -> WorkerInvitationOut:
+    user = await get_user_by_id(db, user_id)
+    if user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot cancel invitation for an already active worker",
+        )
+
+    now = datetime.now(timezone.utc)
+    await db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user.id, PasswordResetToken.used_at.is_(None))
+        .values(used_at=now)
+    )
+    membership = await db.scalar(select(TeamMember).where(TeamMember.user_id == user.id))
+    team = await db.scalar(select(Team).where(Team.id == membership.team_id)) if membership else None
+    sup_name = team.supervisor.full_name if team and team.supervisor else None
+
+    await record_audit_log(
+        db,
+        actor_id=actor.id,
+        action="users.worker_invitation_cancelled",
+        resource_type="user",
+        resource_id=str(user.id),
+        metadata={"email": user.email},
+        ip_address=ip_address,
+    )
+    await db.commit()
+
+    return WorkerInvitationOut(
+        user_id=user.id,
+        full_name=user.full_name,
+        email=user.email,
+        phone=user.phone,
+        team_id=team.id if team else None,
+        team_name=team.name if team else None,
+        supervisor_name=sup_name,
+        is_active=user.is_active,
+        invitation_status="cancelled",
+        expires_at=None,
+        email_sent=False,
+        email_error=None,
+        created_at=user.created_at,
     )

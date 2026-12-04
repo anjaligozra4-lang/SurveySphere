@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,6 +26,31 @@ class LoginRequest(BaseModel):
     email: AppEmail
     password: str = Field(min_length=1, max_length=200)
     remember_me: bool = False
+    expected_role: Literal["admin", "supervisor", "field_worker"] | None = None
+
+
+class RegisterRequest(BaseModel):
+    role: Literal["admin", "supervisor", "field_worker"]
+    full_name: str = Field(min_length=2, max_length=150)
+    email: AppEmail
+    phone: str | None = Field(default=None, max_length=30)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class RegisterResponse(BaseModel):
+    message: str
+    email: AppEmail
+    role: str
+    requires_email_verification: bool = False
+    email_sent: bool = False
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=512)
+
+
+class ResendVerificationRequest(BaseModel):
+    email: AppEmail
 
 
 class TokenPairResponse(BaseModel):

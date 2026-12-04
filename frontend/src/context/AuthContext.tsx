@@ -6,7 +6,12 @@ import { clearOfflineCache } from '@/utils/offlineStore';
 interface AuthContextValue {
   user: UserSummary | null;
   loading: boolean;
-  login: (email: string, password: string, rememberMe: boolean) => Promise<UserSummary>;
+  login: (
+    email: string,
+    password: string,
+    rememberMe: boolean,
+    expectedRole?: UserRole
+  ) => Promise<UserSummary>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
 }
@@ -44,16 +49,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refreshUser();
   }, [refreshUser]);
 
-  const login = useCallback(async (email: string, password: string, rememberMe: boolean) => {
-    const data = await apiFetch<TokenPairResponse>('/auth/login', {
-      method: 'POST',
-      skipAuth: true,
-      body: JSON.stringify({ email, password, remember_me: rememberMe }),
-    });
-    saveTokens(data.access_token, data.refresh_token, rememberMe);
-    setUser(data.user);
-    return data.user;
-  }, []);
+  const login = useCallback(
+    async (
+      email: string,
+      password: string,
+      rememberMe: boolean,
+      expectedRole?: UserRole
+    ) => {
+      const data = await apiFetch<TokenPairResponse>('/auth/login', {
+        method: 'POST',
+        skipAuth: true,
+        body: JSON.stringify({
+          email,
+          password,
+          remember_me: rememberMe,
+          ...(expectedRole ? { expected_role: expectedRole } : {}),
+        }),
+      });
+      if (expectedRole && data.user.role !== expectedRole) {
+        clearTokens();
+        setUser(null);
+        throw new Error(
+          `Role mismatch: this account is registered as ${data.user.role.replace('_', ' ')}, not ${expectedRole.replace('_', ' ')}.`
+        );
+      }
+      saveTokens(data.access_token, data.refresh_token, rememberMe);
+      setUser(data.user);
+      return data.user;
+    },
+    []
+  );
 
   const logout = useCallback(async () => {
     try {

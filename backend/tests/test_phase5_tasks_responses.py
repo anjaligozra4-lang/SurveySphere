@@ -687,3 +687,395 @@ def test_field_worker_blocked_from_assign_endpoint_and_permissions_false() -> No
         assert assign_res.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+async def test_recommend_workers_uses_workload_availability_area_and_performance() -> None:
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        role=SimpleNamespace(name=ROLE_ADMIN),
+        is_active=True,
+    )
+    w_strong = SimpleNamespace(
+        id=uuid.uuid4(),
+        full_name="Strong Worker",
+        email="strong@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+    )
+    w_busy = SimpleNamespace(
+        id=uuid.uuid4(),
+        full_name="Busy Worker",
+        email="busy@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+    )
+    loc_id = uuid.uuid4()
+    target_loc = SimpleNamespace(id=loc_id, latitude=30.901, longitude=75.857)
+
+    class FakeRecDB:
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [w_busy, w_strong])
+
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM survey_locations" in sql:
+                return target_loc
+            if "count(tasks.id)" in sql:
+                vals = list(stmt.compile().params.values())
+                if "completed" in vals:
+                    return 4 if w_strong.id in vals else 0
+                return 0 if w_strong.id in vals else 3
+            if "avg(survey_responses.quality_score)" in sql:
+                vals = list(stmt.compile().params.values())
+                return 92.0 if w_strong.id in vals else None
+            if "FROM survey_responses" in sql:
+                vals = list(stmt.compile().params.values())
+                if w_strong.id in vals:
+                    return SimpleNamespace(gps_latitude=30.902, gps_longitude=75.858)
+                return None
+            return None
+
+    recs = await task_service.recommend_workers_for_task(
+        FakeRecDB(),  # type: ignore[arg-type]
+        actor=admin,  # type: ignore[arg-type]
+        location_id=loc_id,
+        priority="high",
+    )
+    assert len(recs) == 2
+    assert recs[0].worker_id == w_strong.id
+    assert recs[0].score > recs[1].score
+    assert any("Completed tasks: 4" in r for r in recs[0].reasons)
+    assert any("Avg quality score: 92.0/100" in r for r in recs[0].reasons)
+    assert any("km from survey zone" in r for r in recs[0].reasons)
+    assert not any("Completed tasks:" in r for r in recs[1].reasons)
+
+
+async def test_parent_campaign_validation_rejects_mismatched_survey_and_accepts_child_survey() -> None:
+    main_campaign_id = uuid.uuid4()
+    other_campaign_id = uuid.uuid4()
+    child_survey_id = uuid.uuid4()
+
+    main_campaign = SimpleNamespace(id=main_campaign_id, title="Main Punjab Campaign", parent_survey_id=None)
+    other_campaign = SimpleNamespace(id=other_campaign_id, title="Other State Campaign", parent_survey_id=None)
+    child_survey = SimpleNamespace(
+        id=child_survey_id,
+        title="Household Questionnaire v2",
+        parent_survey_id=main_campaign_id,
+    )
+
+    class FakeCampaignDB:
+        async def scalar(self, stmt):
+            vals = list(stmt.compile().params.values())
+            if main_campaign_id in vals:
+                return main_campaign
+            if other_campaign_id in vals:
+                return other_campaign
+            return None
+
+    db = FakeCampaignDB()
+
+    resolved = await task_service._resolve_and_validate_parent_campaign(
+        db,  # type: ignore[arg-type]
+        survey=child_survey,  # type: ignore[arg-type]
+        requested_parent_id=main_campaign_id,
+    )
+    assert resolved.id == main_campaign_id
+
+    standalone = await task_service._resolve_and_validate_parent_campaign(
+        db,  # type: ignore[arg-type]
+        survey=main_campaign,  # type: ignore[arg-type]
+        requested_parent_id=main_campaign_id,
+    )
+    assert standalone.id == main_campaign_id
+
+    with pytest.raises(HTTPException) as exc:
+        await task_service._resolve_and_validate_parent_campaign(
+            db,  # type: ignore[arg-type]
+            survey=child_survey,  # type: ignore[arg-type]
+            requested_parent_id=other_campaign_id,
+        )
+    assert exc.value.status_code == 400
+
+
+def test_serialize_task_compatible_with_minimal_mock_without_parent_fields() -> None:
+    now = datetime.now(timezone.utc)
+    survey_id = uuid.uuid4()
+    minimal_task = SimpleNamespace(
+        id=uuid.uuid4(),
+        survey_id=survey_id,
+        survey=SimpleNamespace(id=survey_id, title="Legacy Mock Survey"),
+        survey_version_id=uuid.uuid4(),
+        team_id=None,
+        team=None,
+        assigned_to_id=None,
+        assigned_to=None,
+        location_id=None,
+        location=None,
+        title="Legacy Mock Task",
+        instructions=None,
+        priority="medium",
+        status="pending",
+        deadline=None,
+        completed_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    summary = task_service._serialize_task(minimal_task)  # type: ignore[arg-type]
+    assert summary.parent_campaign_id == survey_id
+    assert summary.parent_campaign_title == "Legacy Mock Survey"
+
+
+async def test_assign_task_sends_real_email_with_campaign_details_and_prevents_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models.audit import AuditLog
+    from app.models.task import TaskHistory
+
+    now = datetime.now(timezone.utc)
+    deadline = datetime(2026, 12, 20, 17, 0, tzinfo=timezone.utc)
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        full_name="Admin User",
+        email="admin@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_ADMIN),
+    )
+    worker_id = uuid.uuid4()
+    worker = SimpleNamespace(
+        id=worker_id,
+        full_name="Gurpreet Singh",
+        email="gurpreet.qa@gmail.com",
+        role=SimpleNamespace(name=ROLE_FIELD_WORKER),
+        is_active=True,
+    )
+    main_campaign_id = uuid.uuid4()
+    survey_id = uuid.uuid4()
+    loc_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+
+    task = SimpleNamespace(
+        id=task_id,
+        survey_id=survey_id,
+        parent_campaign_id=main_campaign_id,
+        parent_campaign=SimpleNamespace(id=main_campaign_id, title="Punjab Main Campaign"),
+        survey=SimpleNamespace(id=survey_id, title="Household Questionnaire", parent_survey_id=main_campaign_id),
+        survey_version_id=uuid.uuid4(),
+        team_id=uuid.uuid4(),
+        team=SimpleNamespace(name="Ludhiana Team", supervisor=SimpleNamespace(full_name="Sup Alpha")),
+        assigned_to_id=None,
+        assigned_to=None,
+        assigned_by_id=admin.id,
+        location_id=loc_id,
+        location=SimpleNamespace(
+            id=loc_id,
+            name="Ward 5 Zone",
+            district="Ludhiana",
+            constituency="Ludhiana West",
+            latitude=30.9,
+            longitude=75.85,
+            radius_meters=500,
+        ),
+        title="Ward 5 Household Survey",
+        instructions="Visit 20 households",
+        priority="high",
+        status="pending",
+        deadline=deadline,
+        completed_at=None,
+        created_at=now,
+        updated_at=now,
+        history=[],
+    )
+    sent_emails: list[dict] = []
+    audit_logs: list[AuditLog] = []
+
+    class FakeTaskEmailDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM tasks" in sql:
+                return task
+            if "FROM users" in sql:
+                return worker
+            return None
+
+        async def scalars(self, stmt):
+            sql = str(stmt)
+            if "FROM audit_logs" in sql:
+                return SimpleNamespace(all=lambda: list(reversed(audit_logs)))
+            return SimpleNamespace(all=lambda: [])
+
+        def add(self, obj):
+            if isinstance(obj, TaskHistory):
+                obj.id = uuid.uuid4()
+                obj.created_at = now
+                task.history.append(obj)
+            elif isinstance(obj, AuditLog):
+                obj.id = len(audit_logs) + 1
+                obj.created_at = now
+                audit_logs.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+    async def fake_send_task_email(**kwargs):
+        sent_emails.append(kwargs)
+        return True, None
+
+    monkeypatch.setattr(task_service, "send_task_assignment_email", fake_send_task_email)
+    db = FakeTaskEmailDB()
+
+    detail = await task_service.assign_task(
+        db,  # type: ignore[arg-type]
+        task_id=task_id,
+        payload=TaskAssignRequest(assigned_to_id=worker_id),
+        actor=admin,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    assert len(sent_emails) == 1
+    assert sent_emails[0]["recipient_email"] == "gurpreet.qa@gmail.com"
+    assert sent_emails[0]["main_campaign_title"] == "Punjab Main Campaign"
+    assert sent_emails[0]["survey_title"] == "Household Questionnaire"
+    assert sent_emails[0]["district"] == "Ludhiana"
+    assert sent_emails[0]["constituency"] == "Ludhiana West"
+    assert sent_emails[0]["priority"] == "high"
+    assert detail.notification_status == "sent"
+    assert detail.assigned_to_email == "gurpreet.qa@gmail.com"
+
+    # Re-assigning the same worker does NOT send a duplicate email
+    await task_service.assign_task(
+        db,  # type: ignore[arg-type]
+        task_id=task_id,
+        payload=TaskAssignRequest(assigned_to_id=worker_id),
+        actor=admin,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    assert len(sent_emails) == 1
+
+    # Email delivery failure sets notification_status='failed' without falsely reporting sent
+    async def failing_task_email(**_kwargs):
+        return False, "SMTP delivery failed (OSError)"
+
+    monkeypatch.setattr(task_service, "send_task_assignment_email", failing_task_email)
+    detail_failed = await task_service.resend_task_assignment_notification(
+        db,  # type: ignore[arg-type]
+        task_id=task_id,
+        actor=admin,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    assert detail_failed.notification_status == "failed"
+    assert detail_failed.notification_error == "SMTP delivery failed (OSError)"
+
+
+def test_worker_assignment_visibility_and_cross_worker_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real FastAPI route integration test for worker task list, detail, and cross-worker 403."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    import uuid
+    from fastapi.testclient import TestClient
+    from app.core.database import get_db
+    from app.core.permissions import get_current_user
+    from app.main import app
+    from app.services import task_service
+
+    worker_a_id = uuid.uuid4()
+    worker_b_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    survey_id = uuid.uuid4()
+    parent_id = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+
+    worker_a = SimpleNamespace(
+        id=worker_a_id,
+        email="worker.a@gmail.com",
+        full_name="Worker A",
+        role=SimpleNamespace(name="field_worker"),
+        is_active=True,
+    )
+    worker_b = SimpleNamespace(
+        id=worker_b_id,
+        email="worker.b@gmail.com",
+        full_name="Worker B",
+        role=SimpleNamespace(name="field_worker"),
+        is_active=True,
+    )
+    task_obj = SimpleNamespace(
+        id=task_id,
+        survey_id=survey_id,
+        parent_campaign_id=parent_id,
+        parent_campaign=SimpleNamespace(id=parent_id, title="Punjab Main Campaign"),
+        survey=SimpleNamespace(
+            id=survey_id,
+            title="Household Form",
+            parent_survey_id=parent_id,
+            parent_survey=SimpleNamespace(id=parent_id, title="Punjab Main Campaign"),
+        ),
+        survey_version_id=uuid.uuid4(),
+        team_id=None,
+        team=None,
+        assigned_to_id=worker_a_id,
+        assigned_to=worker_a,
+        assigned_by_id=uuid.uuid4(),
+        location_id=uuid.uuid4(),
+        location=SimpleNamespace(
+            name="Ward 7",
+            area_name="Ward 7",
+            district="Amritsar",
+            constituency="Amritsar North",
+            latitude=31.634,
+            longitude=74.872,
+            radius_meters=500,
+        ),
+        title="Cover Ward 7 Households",
+        instructions="Verify all 20 households",
+        priority="high",
+        status="assigned",
+        deadline=now + timedelta(days=2),
+        completed_at=None,
+        created_at=now,
+        updated_at=now,
+        history=[],
+    )
+
+    class RouteDB:
+        async def scalar(self, _stmt):
+            return task_obj
+
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [task_obj])
+
+    async def override_db():
+        yield RouteDB()
+
+    async def fake_notif_statuses(_db, _task_ids):
+        return {str(task_id): ("sent", None)}
+
+    monkeypatch.setattr(task_service, "_load_task_notification_statuses", fake_notif_statuses)
+
+    current_actor = {"user": worker_a}
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = lambda: current_actor["user"]
+    try:
+        client = TestClient(app)
+        list_resp = client.get("/api/v1/tasks")
+        assert list_resp.status_code == 200
+        items = list_resp.json()
+        assert len(items) == 1
+        assert items[0]["title"] == "Cover Ward 7 Households"
+        assert items[0]["parent_campaign_title"] == "Punjab Main Campaign"
+        assert items[0]["location_district"] == "Amritsar"
+        assert items[0]["location_constituency"] == "Amritsar North"
+        assert items[0]["assigned_to_email"] == "worker.a@gmail.com"
+        assert items[0]["notification_status"] == "sent"
+
+        detail_resp = client.get(f"/api/v1/tasks/{task_id}")
+        assert detail_resp.status_code == 200
+        assert detail_resp.json()["instructions"] == "Verify all 20 households"
+
+        current_actor["user"] = worker_b
+        forbidden_resp = client.get(f"/api/v1/tasks/{task_id}")
+        assert forbidden_resp.status_code == 403
+    finally:
+        app.dependency_overrides.clear()

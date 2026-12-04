@@ -132,6 +132,7 @@ async def list_live(
     team_id: uuid.UUID | None = Query(default=None),
     district: str | None = Query(default=None),
     area_id: uuid.UUID | None = Query(default=None),
+    survey_id: uuid.UUID | None = Query(default=None),
     search: str | None = Query(default=None),
     active_only: bool = Query(default=False),
     actor: User = Depends(require_supervisor_or_admin),
@@ -143,6 +144,7 @@ async def list_live(
         team_id=team_id,
         district=district,
         area_id=area_id,
+        survey_id=survey_id,
         search=search,
         active_only=active_only,
     )

@@ -31,8 +31,13 @@ class TrackingSessionOut(BaseModel):
     task_id: uuid.UUID | None
     task_title: str | None = None
     task_status: str | None = None
+    survey_id: uuid.UUID | None = None
+    survey_title: str | None = None
+    parent_campaign_id: uuid.UUID | None = None
+    parent_campaign_title: str | None = None
     area_name: str | None = None
     district: str | None = None
+    constituency: str | None = None
     state: str | None = None
     status: str
     location_status: LocationStatusLiteral = "unavailable"
