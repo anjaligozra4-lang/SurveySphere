@@ -603,3 +603,14 @@ def test_production_settings_reject_insecure_jwt_or_incomplete_smtp() -> None:
     )
     assert valid.APP_ENV == "production"
 
+
+def test_normalize_postgres_url_sanitizes_double_question_mark_for_psycopg() -> None:
+    """Both asyncpg and psycopg URLs must strip stray leading '?'/'&' from query params."""
+    from app.core.config import normalize_postgres_url
+
+    raw = "postgresql://user:pass@ep-host.neon.tech/surveysphere??sslmode=require&channel_binding=require"
+    sync_url = normalize_postgres_url(raw, "psycopg")
+    async_url = normalize_postgres_url(raw, "asyncpg")
+    assert sync_url == "postgresql+psycopg://user:pass@ep-host.neon.tech/surveysphere?sslmode=require&channel_binding=require"
+    assert async_url == "postgresql+asyncpg://user:pass@ep-host.neon.tech/surveysphere?ssl=require"
+
