@@ -100,3 +100,23 @@ class AIFormAssistantResponse(BaseModel):
     summary: str
     suggested_questions: list[SuggestedQuestion] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+SupportedLanguage = Literal["en", "hi", "pa"]
+
+
+class SupportChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class SupportChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1500)
+    language: SupportedLanguage = "en"
+    history: list[SupportChatMessage] = Field(default_factory=list, max_length=20)
+
+
+class SupportChatResponse(BaseModel):
+    reply: str
+    language: SupportedLanguage
+    source: Literal["llm", "knowledge_base"]

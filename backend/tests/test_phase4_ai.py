@@ -157,3 +157,58 @@ async def test_translation_supports_hindi_and_punjabi() -> None:
     )
     assert res.target_language == "Punjabi"
     assert len(res.translations) == 1
+
+
+def test_support_chat_supports_only_en_hi_pa_and_preserves_context() -> None:
+    """Support chat must respond in en/hi/pa (Gurmukhi), preserve history, and reject other languages."""
+    from fastapi.testclient import TestClient
+    from app.ai.support_chat import support_chat_rate_limiter
+    from app.main import app
+
+    support_chat_rate_limiter.reset("support-chat:testclient")
+    client = TestClient(app)
+
+    en_res = client.post(
+        "/api/v1/ai/support-chat",
+        json={"message": "How does GPS tracking consent work?", "language": "en", "history": []},
+    )
+    assert en_res.status_code == 200
+    assert en_res.json()["language"] == "en"
+    assert "consent" in en_res.json()["reply"].lower()
+
+    hi_res = client.post(
+        "/api/v1/ai/support-chat",
+        json={
+            "message": "कृपया इसे विस्तार से समझाएं",
+            "language": "hi",
+            "history": [
+                {"role": "user", "content": "How does GPS tracking consent work?"},
+                {"role": "assistant", "content": en_res.json()["reply"]},
+            ],
+        },
+    )
+    assert hi_res.status_code == 200
+    assert hi_res.json()["language"] == "hi"
+    assert "GPS" in hi_res.json()["reply"]
+
+    pa_res = client.post(
+        "/api/v1/ai/support-chat",
+        json={
+            "message": "ਪੰਜਾਬੀ ਵਿੱਚ ਦੱਸੋ",
+            "language": "pa",
+            "history": [
+                {"role": "user", "content": "How does GPS tracking consent work?"},
+                {"role": "assistant", "content": en_res.json()["reply"]},
+            ],
+        },
+    )
+    assert pa_res.status_code == 200
+    assert pa_res.json()["language"] == "pa"
+    assert "ਸਹਿਮਤੀ" in pa_res.json()["reply"]
+
+    for bad_lang in ("es", "fr", "ur", "hinglish"):
+        bad = client.post(
+            "/api/v1/ai/support-chat",
+            json={"message": "hello", "language": bad_lang, "history": []},
+        )
+        assert bad.status_code == 422

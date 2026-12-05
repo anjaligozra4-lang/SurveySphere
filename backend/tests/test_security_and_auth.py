@@ -592,9 +592,19 @@ def test_production_settings_reject_insecure_jwt_or_incomplete_smtp() -> None:
             EMAIL_FROM="",
         )
 
+    with pytest.raises(ValueError, match="FRONTEND_URL"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            FRONTEND_URL="http://localhost:5173",
+            JWT_SECRET_KEY="a" * 32,
+            JWT_REFRESH_SECRET_KEY="b" * 32,
+        )
+
     valid = Settings(
         _env_file=None,
         APP_ENV="production",
+        FRONTEND_URL="https://surveysphere-web.onrender.com",
         JWT_SECRET_KEY="a" * 32,
         JWT_REFRESH_SECRET_KEY="b" * 32,
         SMTP_ENABLED=True,

@@ -17,9 +17,11 @@ import {
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ApiError } from '@/api/client';
 import { BrandMark } from '@/components/BrandMark';
+import { LanguageSelector } from '@/components/LanguageSelector';
 import { ThermalBackdrop } from '@/components/ThermalBackdrop';
 import { ThemeQuickToggle } from '@/components/ThemeSwitcher';
 import { roleHomePath, useAuth } from '@/context/AuthContext';
+import { useLanguage } from '@/i18n/LanguageContext';
 import type { UserRole } from '@/types/auth';
 
 const ROLE_OPTIONS: Array<{ value: UserRole; label: string; hint: string }> = [
@@ -40,6 +42,7 @@ export default function LoginPage() {
   const { login } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
+  const { t } = useLanguage();
   const reduced = useReducedMotion();
   const navState = (location.state as { registeredEmail?: string; registeredMessage?: string } | null) ?? null;
   const [selectedRole, setSelectedRole] = useState<UserRole>(
@@ -164,7 +167,10 @@ export default function LoginPage() {
             <span className="hidden lg:inline-flex font-mono text-[11px] uppercase tracking-widest text-[#FAF7F2]/55">
               Encrypted JWT Session
             </span>
-            <ThemeQuickToggle onDarkNav />
+            <div className="flex items-center gap-2">
+              <LanguageSelector compact />
+              <ThemeQuickToggle onDarkNav />
+            </div>
           </div>
 
           <motion.div
@@ -174,10 +180,10 @@ export default function LoginPage() {
             className="mt-6"
           >
             <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#FAF7F2]">
-              Welcome back
+              {t('auth.login.heading')}
             </h1>
             <p className="mt-1.5 text-sm text-[#FAF7F2]/70">
-              Select your portal role and sign in with your organization credentials.
+              {t('auth.login.subtitle')}
             </p>
           </motion.div>
 
@@ -339,13 +345,13 @@ export default function LoginPage() {
                   {...register('rememberMe')}
                   className="h-4 w-4 rounded accent-[#2CB8B3]"
                 />
-                <span>Remember me</span>
+                <span>{t('auth.login.rememberMe')}</span>
               </label>
               <Link
                 to="/forgot-password"
                 className="text-[#2CB8B3] hover:text-[#FAF7F2] transition-colors font-medium"
               >
-                Forgot password?
+                {t('auth.login.forgotPassword')}
               </Link>
             </div>
 

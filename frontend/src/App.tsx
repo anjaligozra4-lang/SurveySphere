@@ -1,6 +1,8 @@
 import { lazy, Suspense } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { ProtectedRoute } from '@/components/ProtectedRoute';
+import { SupportChatbot } from '@/components/SupportChatbot';
+import { LanguageProvider } from '@/i18n/LanguageContext';
 import { DashboardShell } from '@/layouts/DashboardShell';
 
 const LandingPage = lazy(() => import('@/pages/LandingPage'));
@@ -45,8 +47,9 @@ function PageLoader() {
 
 export default function App() {
   return (
-    <Suspense fallback={<PageLoader />}>
-      <Routes>
+    <LanguageProvider>
+      <Suspense fallback={<PageLoader />}>
+        <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
@@ -105,7 +108,9 @@ export default function App() {
         </Route>
 
         <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </Suspense>
+        </Routes>
+      </Suspense>
+      <SupportChatbot />
+    </LanguageProvider>
   );
 }

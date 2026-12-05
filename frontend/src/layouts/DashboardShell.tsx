@@ -29,13 +29,16 @@ import {
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { apiFetch } from '@/api/client';
 import { BrandMark } from '@/components/BrandMark';
+import { LanguageSelector } from '@/components/LanguageSelector';
 import { ThermalBackdrop } from '@/components/ThermalBackdrop';
 import { ThemeQuickToggle } from '@/components/ThemeSwitcher';
 import { useAuth } from '@/context/AuthContext';
+import { useLanguage } from '@/i18n/LanguageContext';
+import type { TranslationKey } from '@/i18n/translations';
 import type { UserRole } from '@/types/auth';
 
 interface NavItem {
-  label: string;
+  labelKey: TranslationKey;
   to: string;
   icon: ReactNode;
 }
@@ -56,38 +59,38 @@ interface NotificationListResponse {
 }
 
 const ADMIN_NAV: NavItem[] = [
-  { label: 'Overview', to: '/admin/overview', icon: <LayoutDashboard className="h-4 w-4 shrink-0" /> },
-  { label: 'Survey Studio', to: '/admin/surveys', icon: <PenSquare className="h-4 w-4 shrink-0" /> },
-  { label: 'Responses', to: '/admin/responses', icon: <ClipboardCheck className="h-4 w-4 shrink-0" /> },
-  { label: 'Users', to: '/admin/users', icon: <Users className="h-4 w-4 shrink-0" /> },
-  { label: 'Teams', to: '/admin/teams', icon: <UsersRound className="h-4 w-4 shrink-0" /> },
-  { label: 'Tasks', to: '/admin/tasks', icon: <CheckSquare className="h-4 w-4 shrink-0" /> },
-  { label: 'Live Tracking', to: '/admin/tracking', icon: <MapPin className="h-4 w-4 shrink-0" /> },
-  { label: 'Analytics', to: '/admin/analytics', icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
-  { label: 'Reports', to: '/admin/reports', icon: <FileSpreadsheet className="h-4 w-4 shrink-0" /> },
-  { label: 'Audit Logs', to: '/admin/audit-logs', icon: <ScrollText className="h-4 w-4 shrink-0" /> },
-  { label: 'Settings', to: '/admin/settings', icon: <Settings className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.overview', to: '/admin/overview', icon: <LayoutDashboard className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.surveyStudio', to: '/admin/surveys', icon: <PenSquare className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.responses', to: '/admin/responses', icon: <ClipboardCheck className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.users', to: '/admin/users', icon: <Users className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.teams', to: '/admin/teams', icon: <UsersRound className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.tasks', to: '/admin/tasks', icon: <CheckSquare className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.liveTracking', to: '/admin/tracking', icon: <MapPin className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.analytics', to: '/admin/analytics', icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.reports', to: '/admin/reports', icon: <FileSpreadsheet className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.auditLogs', to: '/admin/audit-logs', icon: <ScrollText className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.settings', to: '/admin/settings', icon: <Settings className="h-4 w-4 shrink-0" /> },
 ];
 
 const SUPERVISOR_NAV: NavItem[] = [
-  { label: 'Overview', to: '/supervisor/overview', icon: <LayoutDashboard className="h-4 w-4 shrink-0" /> },
-  { label: 'Assigned Surveys', to: '/supervisor/surveys', icon: <ClipboardList className="h-4 w-4 shrink-0" /> },
-  { label: 'My Team', to: '/supervisor/team', icon: <UsersRound className="h-4 w-4 shrink-0" /> },
-  { label: 'Tasks', to: '/supervisor/tasks', icon: <CheckSquare className="h-4 w-4 shrink-0" /> },
-  { label: 'Live Tracking', to: '/supervisor/tracking', icon: <MapPin className="h-4 w-4 shrink-0" /> },
-  { label: 'Response Review', to: '/supervisor/reviews', icon: <ShieldCheck className="h-4 w-4 shrink-0" /> },
-  { label: 'Reports', to: '/supervisor/reports', icon: <FileBarChart2 className="h-4 w-4 shrink-0" /> },
-  { label: 'Settings', to: '/supervisor/settings', icon: <Settings className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.overview', to: '/supervisor/overview', icon: <LayoutDashboard className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.assignedSurveys', to: '/supervisor/surveys', icon: <ClipboardList className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.myTeam', to: '/supervisor/team', icon: <UsersRound className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.tasks', to: '/supervisor/tasks', icon: <CheckSquare className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.liveTracking', to: '/supervisor/tracking', icon: <MapPin className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.responseReview', to: '/supervisor/reviews', icon: <ShieldCheck className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.reports', to: '/supervisor/reports', icon: <FileBarChart2 className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.settings', to: '/supervisor/settings', icon: <Settings className="h-4 w-4 shrink-0" /> },
 ];
 
 const WORKER_NAV: NavItem[] = [
-  { label: 'Overview', to: '/worker/overview', icon: <LayoutDashboard className="h-4 w-4 shrink-0" /> },
-  { label: 'My Tasks', to: '/worker/tasks', icon: <CheckSquare className="h-4 w-4 shrink-0" /> },
-  { label: 'Conduct Survey', to: '/worker/conduct', icon: <PenSquare className="h-4 w-4 shrink-0" /> },
-  { label: 'Draft Responses', to: '/worker/drafts', icon: <ClipboardList className="h-4 w-4 shrink-0" /> },
-  { label: 'Submission History', to: '/worker/submissions', icon: <History className="h-4 w-4 shrink-0" /> },
-  { label: 'Notifications', to: '/worker/notifications', icon: <Bell className="h-4 w-4 shrink-0" /> },
-  { label: 'Profile', to: '/worker/profile', icon: <UserCircle className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.overview', to: '/worker/overview', icon: <LayoutDashboard className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.myTasks', to: '/worker/tasks', icon: <CheckSquare className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.conductSurvey', to: '/worker/conduct', icon: <PenSquare className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.draftResponses', to: '/worker/drafts', icon: <ClipboardList className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.submissionHistory', to: '/worker/submissions', icon: <History className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.notifications', to: '/worker/notifications', icon: <Bell className="h-4 w-4 shrink-0" /> },
+  { labelKey: 'nav.profile', to: '/worker/profile', icon: <UserCircle className="h-4 w-4 shrink-0" /> },
 ];
 
 function getNavForRole(role: UserRole): NavItem[] {
@@ -98,6 +101,7 @@ function getNavForRole(role: UserRole): NavItem[] {
 
 export function DashboardShell({ role }: { role: UserRole }) {
   const { user, logout } = useAuth();
+  const { t } = useLanguage();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const reduced = useReducedMotion();
@@ -195,7 +199,7 @@ export function DashboardShell({ role }: { role: UserRole }) {
             <NavLink
               key={item.to}
               to={item.to}
-              title={collapsed ? item.label : undefined}
+              title={collapsed ? t(item.labelKey) : undefined}
               className={({ isActive }) =>
                 `flex items-center ${collapsed ? 'justify-center px-2' : 'gap-3 px-3'} py-2.5 rounded-xl text-sm font-medium transition-all duration-150 ${
                   isActive
@@ -205,7 +209,7 @@ export function DashboardShell({ role }: { role: UserRole }) {
               }
             >
               {item.icon}
-              {!collapsed && <span className="truncate">{item.label}</span>}
+              {!collapsed && <span className="truncate">{t(item.labelKey)}</span>}
             </NavLink>
           ))}
         </nav>
@@ -222,11 +226,11 @@ export function DashboardShell({ role }: { role: UserRole }) {
             <button
               type="button"
               onClick={handleLogout}
-              title="Logout"
+              title={t('common.signOut')}
               className={`${collapsed ? 'w-full' : 'flex-1'} inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--ss-accent)] hover:text-[var(--ss-text-on-accent)] transition-colors`}
             >
               <LogOut className="h-3.5 w-3.5" />
-              {!collapsed && <span>Logout</span>}
+              {!collapsed && <span>{t('common.signOut')}</span>}
             </button>
           </div>
         </div>
@@ -277,7 +281,7 @@ export function DashboardShell({ role }: { role: UserRole }) {
                     }
                   >
                     {item.icon}
-                    <span>{item.label}</span>
+                    <span>{t(item.labelKey)}</span>
                   </NavLink>
                 ))}
               </nav>
@@ -289,7 +293,7 @@ export function DashboardShell({ role }: { role: UserRole }) {
                   className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3 py-2 text-xs font-semibold"
                 >
                   <LogOut className="h-3.5 w-3.5" />
-                  <span>Logout</span>
+                  <span>{t('common.signOut')}</span>
                 </button>
               </div>
             </motion.aside>
@@ -318,6 +322,7 @@ export function DashboardShell({ role }: { role: UserRole }) {
           </div>
 
           <div className="flex items-center gap-2.5 relative">
+            <LanguageSelector compact />
             <ThemeQuickToggle />
 
             {/* Notification Center Button */}
@@ -351,13 +356,13 @@ export function DashboardShell({ role }: { role: UserRole }) {
                   className="absolute right-0 top-12 w-80 max-w-[90vw] rounded-2xl border border-[var(--ss-border-strong)] bg-[var(--ss-bg-surface-solid)] shadow-2xl p-4 z-50 space-y-3"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-display text-sm font-bold">Notifications</span>
+                    <span className="font-display text-sm font-bold">{t('common.notifications')}</span>
                     <button
                       type="button"
                       onClick={() => setNotifOpen(false)}
                       className="text-xs text-[var(--ss-text-muted)] hover:text-[var(--ss-text-primary)]"
                     >
-                      Close
+                      {t('common.close')}
                     </button>
                   </div>
                   {notifications.length === 0 ? (
@@ -418,7 +423,7 @@ export function DashboardShell({ role }: { role: UserRole }) {
                 }
               >
                 {item.icon}
-                <span className="truncate max-w-[72px]">{item.label.split(' ')[0]}</span>
+                <span className="truncate max-w-[72px]">{t(item.labelKey).split(' ')[0]}</span>
               </NavLink>
             ))}
           </nav>

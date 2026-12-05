@@ -171,6 +171,15 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "Production configuration error: SMTP_HOST and EMAIL_FROM are required when SMTP_ENABLED is true."
                 )
+            frontend_lower = self.FRONTEND_URL.strip().lower()
+            if (
+                not frontend_lower.startswith(("https://", "http://"))
+                or "localhost" in frontend_lower
+                or "127.0.0.1" in frontend_lower
+            ):
+                raise ValueError(
+                    "Production configuration error: FRONTEND_URL must be a public non-localhost URL."
+                )
 
         return self
 

@@ -20,8 +20,10 @@ import {
 import { Link, useNavigate } from 'react-router-dom';
 import { apiFetch, ApiError } from '@/api/client';
 import { BrandMark } from '@/components/BrandMark';
+import { LanguageSelector } from '@/components/LanguageSelector';
 import { ThermalBackdrop } from '@/components/ThermalBackdrop';
 import { ThemeQuickToggle } from '@/components/ThemeSwitcher';
+import { useLanguage } from '@/i18n/LanguageContext';
 import type { UserRole } from '@/types/auth';
 
 const ROLE_OPTIONS: Array<{ value: UserRole; label: string; hint: string }> = [
@@ -47,6 +49,7 @@ type RegisterValues = z.infer<typeof registerSchema>;
 
 export default function RegisterPage() {
   const navigate = useNavigate();
+  const { t } = useLanguage();
   const reduced = useReducedMotion();
   const [selectedRole, setSelectedRole] = useState<UserRole>('field_worker');
   const [showPass, setShowPass] = useState(false);
@@ -147,14 +150,17 @@ export default function RegisterPage() {
           <Link to="/">
             <BrandMark />
           </Link>
-          <ThemeQuickToggle onDarkNav />
+          <div className="flex items-center gap-2">
+            <LanguageSelector compact />
+            <ThemeQuickToggle onDarkNav />
+          </div>
         </div>
 
         <h1 className="mt-6 font-display text-2xl sm:text-3xl font-bold text-[#FAF7F2]">
-          Create Account
+          {t('auth.register.heading')}
         </h1>
         <p className="mt-1.5 text-sm text-[#FAF7F2]/70">
-          Create your Field Worker account using your real email address to sign in immediately.
+          {t('auth.register.subtitle')}
         </p>
 
         {serverError && (

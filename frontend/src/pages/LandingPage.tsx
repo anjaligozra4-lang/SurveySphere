@@ -13,12 +13,15 @@ import {
 import { Link } from 'react-router-dom';
 import { BrandMark } from '@/components/BrandMark';
 import { HeroOperationsVisual } from '@/components/HeroOperationsVisual';
+import { LanguageSelector } from '@/components/LanguageSelector';
 import { ThermalBackdrop } from '@/components/ThermalBackdrop';
 import { ThemeQuickToggle } from '@/components/ThemeSwitcher';
 import { roleHomePath, useAuth } from '@/context/AuthContext';
+import { useLanguage } from '@/i18n/LanguageContext';
 
 export default function LandingPage() {
   const { user } = useAuth();
+  const { t } = useLanguage();
   const reduced = useReducedMotion();
 
   const revealProps = reduced
@@ -40,28 +43,29 @@ export default function LandingPage() {
           </Link>
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#FAF7F2]/78">
             <a href="#features" className="hover:text-[#2CB8B3] transition-colors">
-              Survey Studio
+              {t('landing.nav.studio')}
             </a>
             <a href="#tracking" className="hover:text-[#2CB8B3] transition-colors">
-              Live Tracking
+              {t('landing.nav.tracking')}
             </a>
             <a href="#smart-questions" className="hover:text-[#2CB8B3] transition-colors">
-              Smart Questions
+              {t('landing.nav.smartQuestions')}
             </a>
             <a href="#analytics" className="hover:text-[#2CB8B3] transition-colors">
-              Analytics
+              {t('landing.nav.analytics')}
             </a>
             <a href="#how-it-works" className="hover:text-[#2CB8B3] transition-colors">
-              Workflow
+              {t('landing.nav.workflow')}
             </a>
           </nav>
           <div className="flex items-center gap-2.5">
+            <LanguageSelector compact />
             <ThemeQuickToggle onDarkNav />
             <Link
               to={user ? roleHomePath(user.role) : '/login'}
               className="inline-flex items-center gap-2 rounded-xl bg-[#2CB8B3] hover:bg-[#38CCC7] px-4 py-2 text-sm font-bold text-[#091318] transition-colors"
             >
-              <span>{user ? 'Open Dashboard' : 'Sign In'}</span>
+              <span>{user ? 'Open Dashboard' : t('common.signIn')}</span>
               <ArrowRight className="h-4 w-4" />
             </Link>
           </div>
@@ -90,7 +94,7 @@ export default function LandingPage() {
               Intelligent Survey &amp; Field Operations Platform
             </span>
             <h1 className="mt-5 font-display text-4xl sm:text-5xl lg:text-[3.25rem] font-bold tracking-tight leading-[1.12]">
-              Design Smarter Surveys. Coordinate Field Teams in Real Time.
+              {t('landing.hero.title')}
             </h1>
             <p className="mt-5 text-base sm:text-lg text-[#FAF7F2]/78 max-w-2xl leading-relaxed">
               SurveySphere unifies dynamic form authoring, regional geofence planning, offline-safe
@@ -102,14 +106,14 @@ export default function LandingPage() {
                 to={user ? roleHomePath(user.role) : '/login'}
                 className="inline-flex items-center gap-2 rounded-xl bg-[#2CB8B3] hover:bg-[#38CCC7] px-6 py-3 text-sm font-bold text-[#091318] transition-all shadow-lg shadow-[#2CB8B3]/20"
               >
-                <span>{user ? 'Open Dashboard' : 'Get Started / Sign In'}</span>
+                <span>{user ? 'Open Dashboard' : t('landing.hero.ctaPrimary')}</span>
                 <ArrowRight className="h-4 w-4" />
               </Link>
               <a
                 href="#features"
                 className="inline-flex items-center gap-2 rounded-xl border border-white/25 bg-white/[0.04] px-6 py-3 text-sm font-semibold text-[#FAF7F2] hover:border-[#2CB8B3] hover:text-[#2CB8B3] transition-colors"
               >
-                Explore Platform
+                {t('landing.hero.ctaSecondary')}
               </a>
             </div>
           </motion.div>
