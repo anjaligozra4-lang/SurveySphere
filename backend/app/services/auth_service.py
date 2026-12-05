@@ -476,6 +476,23 @@ async def reset_password_with_token(
         resource_id=str(user.id),
         ip_address=ip_address,
     )
+    from app.services.email_outbox_service import enqueue_email
+
+    await enqueue_email(
+        db,
+        event_key=f"password-reset-confirm:{token_row.id}",
+        event_type="password_reset_confirmation",
+        recipient_email=user.email,
+        recipient_user_id=user.id,
+        subject=f"{settings.APP_NAME} — Password Reset Confirmation",
+        body=(
+            f"Hello {getattr(user, 'full_name', None) or user.email},\n\n"
+            f"Your {settings.APP_NAME} password has been updated successfully.\n"
+            f"All previous active sessions have been signed out for your security.\n\n"
+            f"Sign in at: {settings.FRONTEND_URL.rstrip('/')}/login\n\n"
+            "If you did not perform this reset, contact your administrator immediately."
+        ),
+    )
     await db.commit()
 
 
