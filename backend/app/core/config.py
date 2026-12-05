@@ -33,21 +33,21 @@ def normalize_postgres_url(url: str, driver: str) -> str:
         parsed = urlparse(cleaned)
         clean_query = parsed.query.lstrip("?&")
         query_items = parse_qsl(clean_query, keep_blank_values=True)
+        deduped: dict[str, str] = {}
+        for k, v in query_items:
+            clean_key = k.lstrip("?&")
+            if not clean_key:
+                continue
+            if clean_key not in deduped or (not deduped[clean_key] and v):
+                deduped[clean_key] = v
+
         if driver == "asyncpg":
-            has_ssl = any(k.lstrip("?&") == "ssl" for k, _ in query_items)
-            updated_items: list[tuple[str, str]] = []
-            for k, v in query_items:
-                clean_key = k.lstrip("?&")
-                if clean_key == "channel_binding":
-                    continue
-                if clean_key == "sslmode":
-                    if not has_ssl and v:
-                        updated_items.append(("ssl", v))
-                        has_ssl = True
-                else:
-                    updated_items.append((clean_key, v))
-        else:
-            updated_items = [(k.lstrip("?&"), v) for k, v in query_items if k.lstrip("?&")]
+            deduped.pop("channel_binding", None)
+            sslmode_val = deduped.pop("sslmode", None)
+            if "ssl" not in deduped and sslmode_val:
+                deduped["ssl"] = sslmode_val
+
+        updated_items = list(deduped.items())
         cleaned = urlunparse(parsed._replace(query=urlencode(updated_items)))
 
     return cleaned
