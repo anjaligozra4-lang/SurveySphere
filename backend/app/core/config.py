@@ -144,6 +144,31 @@ class Settings(BaseSettings):
         if has_explicit_sync:
             self.SYNC_DATABASE_URL = normalize_postgres_url(self.SYNC_DATABASE_URL, "psycopg")
 
+        if self.APP_ENV.strip().lower() == "production":
+            insecure_defaults = {
+                "",
+                "change-me-in-env-min-32-chars-access",
+                "change-me-in-env-min-32-chars-refresh",
+            }
+            if (
+                self.JWT_SECRET_KEY.strip() in insecure_defaults
+                or len(self.JWT_SECRET_KEY.strip()) < 32
+            ):
+                raise ValueError(
+                    "Production configuration error: JWT_SECRET_KEY must be set to a persistent secret of at least 32 characters."
+                )
+            if (
+                self.JWT_REFRESH_SECRET_KEY.strip() in insecure_defaults
+                or len(self.JWT_REFRESH_SECRET_KEY.strip()) < 32
+            ):
+                raise ValueError(
+                    "Production configuration error: JWT_REFRESH_SECRET_KEY must be set to a persistent secret of at least 32 characters."
+                )
+            if self.SMTP_ENABLED and (not self.SMTP_HOST.strip() or not self.EMAIL_FROM.strip()):
+                raise ValueError(
+                    "Production configuration error: SMTP_HOST and EMAIL_FROM are required when SMTP_ENABLED is true."
+                )
+
         return self
 
     @property

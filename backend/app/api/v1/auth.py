@@ -16,20 +16,27 @@ from app.schemas.auth import (
     MessageResponse,
     ProfileUpdateRequest,
     RefreshRequest,
+    RegisterRequest,
+    RegisterResponse,
+    ResendVerificationRequest,
     ResetPasswordRequest,
     SessionInfo,
     TokenPairResponse,
     UserSummary,
+    VerifyEmailRequest,
 )
 from app.services.audit_service import record_audit_log
 from app.services.auth_service import (
     authenticate_user,
     change_user_password,
     logout_session,
+    register_user,
     request_password_reset,
+    resend_verification_email,
     reset_password_with_token,
     rotate_refresh_token,
     to_user_summary,
+    verify_email_token,
 )
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -53,9 +60,66 @@ async def login(
         email=payload.email,
         password=payload.password,
         remember_me=payload.remember_me,
+        expected_role=payload.expected_role,
         ip_address=_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
+
+
+@router.post("/register", response_model=RegisterResponse, status_code=201)
+async def register(
+    payload: RegisterRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> RegisterResponse:
+    return await register_user(db, payload=payload, ip_address=_client_ip(request))
+
+
+@router.post("/verify-email", response_model=MessageResponse)
+async def verify_email(
+    payload: VerifyEmailRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> MessageResponse:
+    await verify_email_token(db, raw_token=payload.token, ip_address=_client_ip(request))
+    return MessageResponse(
+        message="Email verified! Your Field Worker account is now active. You can sign in."
+    )
+
+
+@router.post("/resend-verification", response_model=MessageResponse)
+async def resend_verification(
+    payload: ResendVerificationRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> MessageResponse:
+    await resend_verification_email(db, email=payload.email, ip_address=_client_ip(request))
+    return MessageResponse(
+        message="If an unverified Field Worker account matches that email, a fresh verification link has been sent."
+    )
+
+
+@router.get("/me/team-context")
+async def get_my_team_context(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, str | None]:
+    from app.models.team import Team, TeamMember
+
+    membership = await db.scalar(
+        select(TeamMember).where(
+            TeamMember.user_id == current_user.id,
+            TeamMember.is_active.is_(True),
+        )
+    )
+    if membership is None:
+        return {"team_id": None, "team_name": None, "supervisor_name": None}
+    team = await db.scalar(select(Team).where(Team.id == membership.team_id))
+    return {
+        "team_id": str(team.id) if team else None,
+        "team_name": team.name if team else None,
+        "supervisor_name": team.supervisor.full_name if team and team.supervisor else None,
+    }
 
 
 @router.post("/refresh", response_model=TokenPairResponse)

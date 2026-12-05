@@ -284,6 +284,11 @@ async def submit_response(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
     if resp.worker_id != worker.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Response access denied")
+    if resp.status == "approved":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Approved responses cannot be modified",
+        )
     if resp.status == "submitted":
         return serialize_response(resp)
 
@@ -539,6 +544,18 @@ async def sync_offline_batch(
                     idempotency_key=item.idempotency_key,
                     status="conflict",
                     detail="Survey version changed since offline cache was downloaded",
+                )
+            )
+            continue
+
+        try:
+            await _validate_required_answers(db, item.survey_version_id, item.answers)
+        except HTTPException as exc:
+            results.append(
+                OfflineSyncItemResult(
+                    idempotency_key=item.idempotency_key,
+                    status="conflict",
+                    detail=str(exc.detail),
                 )
             )
             continue

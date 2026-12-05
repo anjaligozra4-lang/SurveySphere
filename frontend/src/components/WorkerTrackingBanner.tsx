@@ -6,12 +6,15 @@ import {
   Gauge,
   MapPin,
   Navigation,
+  Pause,
+  Play,
   Radio,
   ShieldCheck,
   Square,
   WifiOff,
 } from 'lucide-react';
 import { apiFetch, ApiError } from '@/api/client';
+import { WorkerLiveMap } from '@/components/WorkerLiveMap';
 import type { TaskSummary } from '@/types/task';
 
 interface QueuedPing {
@@ -33,6 +36,7 @@ const MAX_QUEUED_PINGS = 25;
 
 export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [isPaused, setIsPaused] = useState(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string>(taskId ?? '');
   const [consentChecked, setConsentChecked] = useState(false);
   const [showConsent, setShowConsent] = useState(false);
@@ -109,7 +113,10 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
       clearWatch();
       sessionIdRef.current = null;
       setSessionId(null);
+      setIsPaused(false);
       setConsentChecked(false);
+      setTelemetry(null);
+      setLastPing(null);
       queueRef.current = [];
       setQueuedCount(0);
       if (notice) setStatusNotice(notice);
@@ -246,6 +253,32 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
         }
       };
 
+      if (typeof navigator.geolocation.getCurrentPosition === 'function') {
+        navigator.geolocation.getCurrentPosition(
+          handlePosition,
+          (geoErr) => {
+            if (geoErr.code === geoErr.TIMEOUT) {
+              navigator.geolocation.getCurrentPosition(
+                handlePosition,
+                handleGeoError,
+                {
+                  enableHighAccuracy: false,
+                  maximumAge: 30_000,
+                  timeout: 10_000,
+                }
+              );
+            } else {
+              handleGeoError(geoErr);
+            }
+          },
+          {
+            enableHighAccuracy: true,
+            maximumAge: 10_000,
+            timeout: 8_000,
+          }
+        );
+      }
+
       watchIdRef.current = navigator.geolocation.watchPosition(
         handlePosition,
         handleGeoError,
@@ -271,6 +304,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
       });
       sessionIdRef.current = res.id;
       setSessionId(res.id);
+      setIsPaused(false);
       setShowConsent(false);
       startWatch(res.id);
     } catch (err) {
@@ -284,8 +318,17 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
     clearWatch();
     try {
       await apiFetch(`/tracking/sessions/${sid}/stop`, { method: 'POST' });
-    } finally {
       terminateLocalSession('Tracking session ended cleanly.');
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 400)) {
+        terminateLocalSession('Tracking session was already closed on the server.');
+      } else {
+        setErrorMsg(
+          err instanceof ApiError
+            ? `Failed to stop tracking session: ${err.message}`
+            : 'Failed to stop tracking session. Please retry.'
+        );
+      }
     }
   };
 
@@ -293,7 +336,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
     gpsPerm === 'granted'
       ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30'
       : gpsPerm === 'denied' || gpsPerm === 'unavailable'
-        ? 'bg-rose-500/20 text-rose-200 border-rose-400/30'
+        ? 'bg-[#E06E5B]/20 text-[#FAF7F2] border-[#E06E5B]/45'
         : 'bg-amber-500/20 text-amber-200 border-amber-400/30';
 
   return (
@@ -310,7 +353,11 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
               <p className="text-sm font-bold flex items-center gap-1.5">
                 <Navigation className="h-4 w-4 text-[var(--ss-accent)] shrink-0" />
                 <span>
-                  {sessionId ? 'Work Location Tracking Active' : 'Location Tracking Paused'}
+                  {sessionId
+                    ? isPaused
+                      ? 'Work Location Tracking Paused'
+                      : 'Work Location Tracking Active'
+                    : 'Location Tracking Paused'}
                 </span>
               </p>
               <span
@@ -336,14 +383,43 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
 
         <div className="flex items-center gap-2 shrink-0">
           {sessionId ? (
-            <button
-              type="button"
-              onClick={() => void stopTracking()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3.5 py-2 text-xs font-bold shadow-sm hover:opacity-95"
-            >
-              <Square className="h-3.5 w-3.5" />
-              Stop Tracking
-            </button>
+            <>
+              {isPaused ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPaused(false);
+                    setStatusNotice(null);
+                    startWatch(sessionId);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 px-3 py-2 text-xs font-bold hover:bg-white/10"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Resume
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearWatch();
+                    setIsPaused(true);
+                    setStatusNotice('Tracking paused by field worker. No GPS updates are sent while paused.');
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 px-3 py-2 text-xs font-bold hover:bg-white/10"
+                >
+                  <Pause className="h-3.5 w-3.5" />
+                  Pause
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void stopTracking()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3.5 py-2 text-xs font-bold shadow-sm hover:opacity-95"
+              >
+                <Square className="h-3.5 w-3.5" />
+                Stop Tracking
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -357,50 +433,78 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
         </div>
       </div>
 
-      {sessionId && telemetry && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-xl bg-white/5 border border-white/10 p-2.5 text-[11px] font-mono">
-          <div className="truncate">
-            <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
-              Coordinates
-            </span>
-            <span>
-              {telemetry.latitude.toFixed(5)}, {telemetry.longitude.toFixed(5)}
-            </span>
-          </div>
-          <div>
-            <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
-              Accuracy
-            </span>
-            <span>
-              {telemetry.accuracy_meters != null
-                ? `±${Math.round(telemetry.accuracy_meters)} m`
-                : 'N/A'}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <Gauge className="h-3.5 w-3.5 text-[var(--ss-accent)] shrink-0" />
-            <div>
-              <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
-                Speed
-              </span>
+      {sessionId && (
+        <div className="space-y-3" data-testid="worker-tracking-active-section">
+          {telemetry ? (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 rounded-xl bg-white/5 border border-white/10 p-2.5 text-[11px] font-mono">
+                <div className="truncate">
+                  <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+                    Latitude
+                  </span>
+                  <span>{telemetry.latitude.toFixed(5)}</span>
+                </div>
+                <div className="truncate">
+                  <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+                    Longitude
+                  </span>
+                  <span>{telemetry.longitude.toFixed(5)}</span>
+                </div>
+                <div>
+                  <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+                    Accuracy
+                  </span>
+                  <span>
+                    {telemetry.accuracy_meters != null
+                      ? `±${Math.round(telemetry.accuracy_meters)} m`
+                      : 'N/A'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Gauge className="h-3.5 w-3.5 text-[var(--ss-accent)] shrink-0" />
+                  <div>
+                    <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+                      Speed
+                    </span>
+                    <span>
+                      {telemetry.speed_mps != null
+                        ? `${(telemetry.speed_mps * 3.6).toFixed(1)} km/h`
+                        : 'Stationary'}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 col-span-2 sm:col-span-1">
+                  <Compass className="h-3.5 w-3.5 text-[var(--ss-accent)] shrink-0" />
+                  <div>
+                    <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
+                      Last Sync
+                    </span>
+                    <span>{lastPing ?? telemetry.timestamp}</span>
+                  </div>
+                </div>
+              </div>
+
+              <WorkerLiveMap
+                latitude={telemetry.latitude}
+                longitude={telemetry.longitude}
+                accuracyMeters={telemetry.accuracy_meters}
+                speedMps={telemetry.speed_mps}
+                lastSync={lastPing ?? telemetry.timestamp}
+              />
+            </>
+          ) : (
+            <div
+              data-testid="worker-map-waiting"
+              className="rounded-xl border border-white/15 bg-white/5 px-3.5 py-3 text-xs text-white/80 flex items-center gap-2"
+            >
+              <MapPin className="h-4 w-4 text-[var(--ss-accent)] shrink-0" />
               <span>
-                {telemetry.speed_mps != null
-                  ? `${(telemetry.speed_mps * 3.6).toFixed(1)} km/h`
-                  : 'Stationary'}
+                {gpsPerm === 'denied'
+                  ? 'GPS permission denied. Grant browser location access to render your live position on the map.'
+                  : 'Waiting for real device GPS fix before rendering your live position marker...'}
               </span>
             </div>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <Compass className="h-3.5 w-3.5 text-[var(--ss-accent)] shrink-0" />
-            <div>
-              <span className="block text-[10px] font-sans uppercase tracking-wider text-white/60">
-                Heading
-              </span>
-              <span>
-                {telemetry.heading_deg != null ? `${Math.round(telemetry.heading_deg)}°` : 'N/A'}
-              </span>
-            </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -481,7 +585,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
         </p>
       )}
       {errorMsg && (
-        <p className="text-xs text-rose-300 flex items-center gap-1.5">
+        <p className="text-xs text-[#E06E5B] flex items-center gap-1.5">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
           {errorMsg}
         </p>

@@ -98,6 +98,8 @@ export interface SurveySummary {
   description: string | null;
   category_id: string | null;
   category_name: string | null;
+  parent_survey_id: string | null;
+  parent_survey_title: string | null;
   target_audience: string | null;
   objective: string | null;
   instructions: string | null;

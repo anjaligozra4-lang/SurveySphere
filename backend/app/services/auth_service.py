@@ -7,6 +7,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.permissions import ROLE_FIELD_WORKER
 from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import (
     create_access_token,
@@ -19,10 +20,14 @@ from app.core.security import (
     verify_password,
 )
 from app.models.auth import PasswordResetToken, RefreshToken, UserSession
+from app.models.rbac import Role
 from app.models.user import User
-from app.schemas.auth import TokenPairResponse, UserSummary
+from app.schemas.auth import RegisterRequest, RegisterResponse, TokenPairResponse, UserSummary
 from app.services.audit_service import record_audit_log
-from app.services.email_service import send_password_reset_email
+from app.services.email_service import (
+    send_password_reset_email,
+    send_registration_verification_email,
+)
 
 settings = get_settings()
 
@@ -57,6 +62,7 @@ async def authenticate_user(
     email: str,
     password: str,
     remember_me: bool,
+    expected_role: str | None = None,
     ip_address: str | None,
     user_agent: str | None,
 ) -> TokenPairResponse:
@@ -100,6 +106,34 @@ async def authenticate_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is deactivated. Please contact your administrator.",
         )
+
+    if expected_role is not None:
+        actual_role = user.role.name if user.role else ""
+        if actual_role != expected_role:
+            role_labels = {
+                "admin": "Admin",
+                "supervisor": "Supervisor",
+                "field_worker": "Field Worker",
+            }
+            actual_label = role_labels.get(actual_role, actual_role or "Unknown")
+            expected_label = role_labels.get(expected_role, expected_role)
+            await record_audit_log(
+                db,
+                actor_id=user.id,
+                action="auth.login_blocked_role_mismatch",
+                resource_type="user",
+                resource_id=str(user.id),
+                metadata={"expected_role": expected_role, "actual_role": actual_role},
+                ip_address=ip_address,
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Role mismatch: this account is registered as {actual_label}, "
+                    f"not {expected_label}."
+                ),
+            )
 
     login_rate_limiter.reset(rate_key)
     if needs_password_rehash(user.password_hash):
@@ -381,7 +415,6 @@ async def reset_password_with_token(
         select(User).where(
             User.id == token_row.user_id,
             User.deleted_at.is_(None),
-            User.is_active.is_(True),
         )
     )
     if user is None:
@@ -389,6 +422,29 @@ async def reset_password_with_token(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Account is unavailable for password reset",
         )
+    if not user.is_active:
+        if user.role and user.role.name == ROLE_FIELD_WORKER and user.last_login_at is None:
+            from app.models.team import TeamMember
+
+            user.is_active = True
+            await db.execute(
+                update(TeamMember)
+                .where(TeamMember.user_id == user.id)
+                .values(is_active=True)
+            )
+            await record_audit_log(
+                db,
+                actor_id=user.id,
+                action="users.worker_activated",
+                resource_type="user",
+                resource_id=str(user.id),
+                ip_address=ip_address,
+            )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Account is unavailable for password reset",
+            )
 
     user.password_hash = hash_password(new_password)
     token_row.used_at = now
@@ -471,6 +527,170 @@ async def change_user_password(
         action="auth.password_changed",
         resource_type="user",
         resource_id=str(user.id),
+        ip_address=ip_address,
+    )
+    await db.commit()
+
+
+async def register_user(
+    db: AsyncSession,
+    *,
+    payload: RegisterRequest,
+    ip_address: str | None,
+) -> RegisterResponse:
+    """Register a Field Worker with email ownership verification; block public Admin/Supervisor self-signup."""
+    if payload.role == "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public Admin registration is disabled. Admin accounts require existing Administrator authorization.",
+        )
+    if payload.role == "supervisor":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Supervisor registration requires an Administrator invitation or approval.",
+        )
+
+    normalized_email = payload.email.strip().lower()
+    existing = await db.scalar(select(User).where(User.email == normalized_email))
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists",
+        )
+
+    worker_role = await db.scalar(select(Role).where(Role.name == ROLE_FIELD_WORKER))
+    if worker_role is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Field Worker role is not configured",
+        )
+
+    now = datetime.now(timezone.utc)
+    user = User(
+        role_id=worker_role.id,
+        email=normalized_email,
+        password_hash=hash_password(payload.password),
+        full_name=payload.full_name.strip(),
+        phone=payload.phone.strip() if payload.phone else None,
+        is_active=True,
+        can_create_survey_drafts=False,
+    )
+    db.add(user)
+    await db.flush()
+
+    await record_audit_log(
+        db,
+        actor_id=user.id,
+        action="auth.worker_registered",
+        resource_type="user",
+        resource_id=str(user.id),
+        metadata={"role": ROLE_FIELD_WORKER, "is_active": True},
+        ip_address=ip_address,
+    )
+    await db.commit()
+
+    return RegisterResponse(
+        message="Field Worker account created. You can now sign in.",
+        email=normalized_email,
+        role=ROLE_FIELD_WORKER,
+        requires_email_verification=False,
+        email_sent=False,
+    )
+
+
+async def verify_email_token(
+    db: AsyncSession,
+    *,
+    raw_token: str,
+    ip_address: str | None,
+) -> None:
+    now = datetime.now(timezone.utc)
+    token_row = await db.scalar(
+        select(PasswordResetToken).where(
+            PasswordResetToken.token_hash == hash_token(raw_token)
+        )
+    )
+    if token_row is None or token_row.used_at is not None or token_row.expires_at <= now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Verification link is invalid or has expired",
+        )
+
+    user = await db.scalar(
+        select(User).where(User.id == token_row.user_id, User.deleted_at.is_(None))
+    )
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Account is unavailable for verification",
+        )
+
+    from app.models.team import TeamMember
+
+    user.is_active = True
+    token_row.used_at = now
+    await db.execute(
+        update(TeamMember).where(TeamMember.user_id == user.id).values(is_active=True)
+    )
+    await record_audit_log(
+        db,
+        actor_id=user.id,
+        action="auth.email_verified",
+        resource_type="user",
+        resource_id=str(user.id),
+        ip_address=ip_address,
+    )
+    await db.commit()
+
+
+async def resend_verification_email(
+    db: AsyncSession,
+    *,
+    email: str,
+    ip_address: str | None,
+) -> None:
+    """Re-issue a single-use verification token for an inactive Field Worker without disclosing existence."""
+    normalized_email = email.strip().lower()
+    reset_rate_limiter.check(f"verify-resend:{ip_address or 'unknown'}:{normalized_email}")
+
+    user = await db.scalar(
+        select(User).where(
+            User.email == normalized_email,
+            User.deleted_at.is_(None),
+            User.is_active.is_(False),
+        )
+    )
+    if user is None or not user.role or user.role.name != ROLE_FIELD_WORKER:
+        return
+
+    now = datetime.now(timezone.utc)
+    await db.execute(
+        update(PasswordResetToken)
+        .where(PasswordResetToken.user_id == user.id, PasswordResetToken.used_at.is_(None))
+        .values(used_at=now)
+    )
+    raw_token = generate_secure_token(32)
+    db.add(
+        PasswordResetToken(
+            user_id=user.id,
+            token_hash=hash_token(raw_token),
+            expires_at=now + timedelta(hours=24),
+        )
+    )
+    verification_link = f"{settings.FRONTEND_URL.rstrip('/')}/verify-email?token={raw_token}"
+    email_sent, _ = await send_registration_verification_email(
+        recipient_email=normalized_email,
+        full_name=user.full_name,
+        verification_link=verification_link,
+        expires_hours=24,
+    )
+    await record_audit_log(
+        db,
+        actor_id=user.id,
+        action="auth.verification_resent",
+        resource_type="user",
+        resource_id=str(user.id),
+        metadata={"email_sent": email_sent},
         ip_address=ip_address,
     )
     await db.commit()

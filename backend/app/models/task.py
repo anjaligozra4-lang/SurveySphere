@@ -15,6 +15,9 @@ class Task(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     survey_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("surveys.id", ondelete="RESTRICT"), nullable=False, index=True
     )
+    parent_campaign_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("surveys.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     survey_version_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("survey_versions.id", ondelete="RESTRICT"),
@@ -46,7 +49,10 @@ class Task(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    survey: Mapped["Survey"] = relationship("Survey", lazy="selectin")
+    survey: Mapped["Survey"] = relationship("Survey", foreign_keys=[survey_id], lazy="selectin")
+    parent_campaign: Mapped["Survey | None"] = relationship(
+        "Survey", foreign_keys=[parent_campaign_id], lazy="selectin"
+    )
     team: Mapped["Team | None"] = relationship("Team", lazy="selectin")
     assigned_to: Mapped["User | None"] = relationship(
         "User", foreign_keys=[assigned_to_id], lazy="selectin"

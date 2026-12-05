@@ -15,13 +15,18 @@ export interface TaskSummary {
   id: string;
   survey_id: string;
   survey_title: string;
+  parent_campaign_id: string | null;
+  parent_campaign_title: string | null;
   survey_version_id: string;
   team_id: string | null;
   team_name: string | null;
   assigned_to_id: string | null;
   assigned_to_name: string | null;
+  assigned_to_email?: string | null;
   location_id: string | null;
   location_name: string | null;
+  location_district?: string | null;
+  location_constituency?: string | null;
   location_latitude: number | null;
   location_longitude: number | null;
   location_radius_meters: number | null;
@@ -31,6 +36,8 @@ export interface TaskSummary {
   status: TaskStatus;
   deadline: string | null;
   is_overdue: boolean;
+  notification_status?: 'pending' | 'sent' | 'failed';
+  notification_error?: string | null;
   completed_at: string | null;
   created_at: string;
   updated_at: string;

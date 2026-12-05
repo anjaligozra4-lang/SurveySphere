@@ -51,3 +51,33 @@ class UserActivityResponse(BaseModel):
     user: UserSummary
     recent_audit_events: list[AuditActivityItem]
     active_session_count: int
+
+
+InvitationStatusLiteral = Literal["pending", "accepted", "expired", "failed", "cancelled"]
+
+
+class WorkerInviteRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=150)
+    email: AppEmail
+    phone: str | None = Field(default=None, max_length=30)
+    team_id: uuid.UUID | None = None
+    supervisor_id: uuid.UUID | None = None
+    send_invitation_email: bool = True
+
+
+class WorkerInvitationOut(BaseModel):
+    user_id: uuid.UUID
+    full_name: str
+    email: AppEmail
+    phone: str | None = None
+    team_id: uuid.UUID | None = None
+    team_name: str | None = None
+    supervisor_name: str | None = None
+    is_active: bool
+    invitation_status: InvitationStatusLiteral
+    expires_at: datetime | None = None
+    email_sent: bool = False
+    email_error: str | None = None
+    assigned_tasks_count: int = 0
+    assigned_campaigns: list[str] = Field(default_factory=list)
+    created_at: datetime

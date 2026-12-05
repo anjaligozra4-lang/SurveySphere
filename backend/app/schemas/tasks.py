@@ -20,6 +20,7 @@ TaskStatusLiteral = Literal[
 
 class TaskCreateRequest(BaseModel):
     survey_id: uuid.UUID
+    parent_campaign_id: uuid.UUID | None = None
     team_id: uuid.UUID | None = None
     assigned_to_id: uuid.UUID | None = None
     location_id: uuid.UUID | None = None
@@ -38,6 +39,7 @@ class TaskUpdateRequest(BaseModel):
 
 
 class TaskAssignRequest(BaseModel):
+    parent_campaign_id: uuid.UUID | None = None
     team_id: uuid.UUID | None = None
     assigned_to_id: uuid.UUID | None = None
     note: str | None = None
@@ -65,13 +67,18 @@ class TaskSummary(BaseModel):
     id: uuid.UUID
     survey_id: uuid.UUID
     survey_title: str
+    parent_campaign_id: uuid.UUID | None = None
+    parent_campaign_title: str | None = None
     survey_version_id: uuid.UUID
     team_id: uuid.UUID | None
     team_name: str | None
     assigned_to_id: uuid.UUID | None
     assigned_to_name: str | None
+    assigned_to_email: str | None = None
     location_id: uuid.UUID | None
     location_name: str | None
+    location_district: str | None = None
+    location_constituency: str | None = None
     location_latitude: float | None = None
     location_longitude: float | None = None
     location_radius_meters: int | None = None
@@ -81,6 +88,8 @@ class TaskSummary(BaseModel):
     status: str
     deadline: datetime | None
     is_overdue: bool = False
+    notification_status: Literal["pending", "sent", "failed"] = "pending"
+    notification_error: str | None = None
     completed_at: datetime | None
     created_at: datetime
     updated_at: datetime

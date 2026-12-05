@@ -126,6 +126,18 @@ async def assign_task(
     )
 
 
+@router.post("/{task_id}/resend-notification", response_model=TaskDetailResponse)
+async def resend_task_notification(
+    task_id: uuid.UUID,
+    request: Request,
+    actor: User = Depends(require_supervisor_or_admin),
+    db: AsyncSession = Depends(get_db),
+) -> TaskDetailResponse:
+    return await task_service.resend_task_assignment_notification(
+        db, task_id=task_id, actor=actor, ip_address=_client_ip(request)
+    )
+
+
 @router.post("/{task_id}/status", response_model=TaskDetailResponse)
 async def update_task_status(
     task_id: uuid.UUID,

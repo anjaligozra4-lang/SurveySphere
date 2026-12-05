@@ -159,6 +159,7 @@ class SurveyCreateRequest(BaseModel):
     title: str = Field(min_length=3, max_length=255)
     description: str | None = None
     category_id: uuid.UUID | None = None
+    parent_survey_id: uuid.UUID | None = None
     target_audience: str | None = Field(default=None, max_length=255)
     objective: str | None = None
     instructions: str | None = None
@@ -173,6 +174,7 @@ class SurveyUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=3, max_length=255)
     description: str | None = None
     category_id: uuid.UUID | None = None
+    parent_survey_id: uuid.UUID | None = None
     target_audience: str | None = Field(default=None, max_length=255)
     objective: str | None = None
     instructions: str | None = None
@@ -192,6 +194,8 @@ class SurveySummary(BaseModel):
     description: str | None
     category_id: uuid.UUID | None
     category_name: str | None
+    parent_survey_id: uuid.UUID | None = None
+    parent_survey_title: str | None = None
     target_audience: str | None
     objective: str | None
     instructions: str | None

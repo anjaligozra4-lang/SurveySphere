@@ -197,3 +197,136 @@ async def test_update_team_assigns_replaces_and_unassigns_supervisor_preserving_
     assert res4.supervisor_id is None
     assert res4.supervisor_name is None
     assert res4.is_active is False
+
+
+async def test_invite_field_worker_real_email_duplicate_and_activation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from app.models.auth import PasswordResetToken
+    from app.models.rbac import Role
+    from app.models.team import TeamMember
+    from app.models.user import User
+    from app.schemas.users import WorkerInviteRequest
+    from app.services import auth_service, user_service
+    from app.core.security import hash_token, verify_password
+
+    now = datetime.now(timezone.utc)
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="admin@surveysphere.local",
+        role=SimpleNamespace(name=ROLE_ADMIN),
+    )
+    sup = SimpleNamespace(id=uuid.uuid4(), full_name="Supervisor One")
+    team_id = uuid.uuid4()
+    team = SimpleNamespace(id=team_id, name="Ludhiana Field Team", supervisor=sup)
+    worker_role = Role(id=uuid.uuid4(), name=ROLE_FIELD_WORKER)
+
+    users_store: list[User] = []
+    tokens_store: list[PasswordResetToken] = []
+    members_store: list[TeamMember] = []
+    sent_invites: list[dict] = []
+
+    class FakeInviteDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            vals = list(stmt.compile().params.values())
+            if "FROM users" in sql:
+                for u in users_store:
+                    if u.email in vals or u.id in vals:
+                        return u
+                return None
+            if "FROM roles" in sql:
+                return worker_role
+            if "FROM teams" in sql:
+                return team if team_id in vals else None
+            if "FROM password_reset_tokens" in sql:
+                for t in reversed(tokens_store):
+                    if t.token_hash in vals:
+                        return t
+                return None
+            return None
+
+        async def scalars(self, _stmt):
+            return SimpleNamespace(all=lambda: [])
+
+        async def execute(self, _stmt):
+            for m in members_store:
+                m.is_active = True
+
+        def add(self, obj):
+            if isinstance(obj, User):
+                obj.id = uuid.uuid4()
+                obj.role = worker_role
+                obj.created_at = now
+                obj.last_login_at = None
+                users_store.append(obj)
+            elif isinstance(obj, PasswordResetToken):
+                obj.id = uuid.uuid4()
+                tokens_store.append(obj)
+            elif isinstance(obj, TeamMember):
+                obj.id = uuid.uuid4()
+                members_store.append(obj)
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    async def fake_send_invite(**kwargs):
+        sent_invites.append(kwargs)
+        return True, None
+
+    monkeypatch.setattr(user_service, "send_worker_invitation_email", fake_send_invite)
+    db = FakeInviteDB()
+
+    inv = await user_service.invite_field_worker(
+        db,  # type: ignore[arg-type]
+        payload=WorkerInviteRequest(
+            full_name="Gurpreet Singh",
+            email="gurpreet.qa@gmail.com",
+            phone="+919876543210",
+            team_id=team_id,
+        ),
+        actor=admin,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    assert inv.email == "gurpreet.qa@gmail.com"
+    assert inv.is_active is False
+    assert inv.invitation_status == "pending"
+    assert inv.email_sent is True
+    assert inv.team_name == "Ludhiana Field Team"
+    assert inv.supervisor_name == "Supervisor One"
+    assert len(sent_invites) == 1
+    assert sent_invites[0]["recipient_email"] == "gurpreet.qa@gmail.com"
+
+    # Duplicate email rejected with 409
+    with pytest.raises(HTTPException) as exc:
+        await user_service.invite_field_worker(
+            db,  # type: ignore[arg-type]
+            payload=WorkerInviteRequest(
+                full_name="Duplicate",
+                email="GURPREET.QA@gmail.com",
+                team_id=team_id,
+            ),
+            actor=admin,  # type: ignore[arg-type]
+            ip_address="127.0.0.1",
+        )
+    assert exc.value.status_code == 409
+
+    # Worker activates account and sets password via invitation link token
+    raw_token = sent_invites[0]["activation_link"].split("token=")[-1]
+    assert tokens_store[0].token_hash == hash_token(raw_token)
+    await auth_service.reset_password_with_token(
+        db,  # type: ignore[arg-type]
+        raw_token=raw_token,
+        new_password="WorkerSetPass!2026",
+        ip_address="127.0.0.1",
+    )
+    assert users_store[0].is_active is True
+    assert verify_password("WorkerSetPass!2026", users_store[0].password_hash) is True
+    assert members_store[0].is_active is True

@@ -370,6 +370,16 @@ async def review_survey_response(
     resp = await db.scalar(select(SurveyResponse).where(SurveyResponse.id == response_id))
     if resp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Response not found")
+    if resp.status == "draft":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Draft responses cannot be reviewed before submission",
+        )
+    if resp.status == "approved":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Approved responses are locked and cannot be re-reviewed",
+        )
 
     if reviewer.role and reviewer.role.name == ROLE_SUPERVISOR:
         team_ids = set(
