@@ -1,15 +1,16 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR
 from app.models.audit import AuditLog, SystemSetting
+from app.models.email_outbox import EmailOutbox
 from app.models.survey import Survey, SurveyAssignment, SurveyLocation, SurveyVersion
 from app.models.task import Task, TaskHistory
 from app.models.team import Team, TeamMember
@@ -25,16 +26,17 @@ from app.schemas.tasks import (
     WorkerRecommendation,
 )
 from app.services.audit_service import record_audit_log
-from app.services.email_service import send_task_assignment_email
+from app.services.email_outbox_service import enqueue_email
 from app.services.notification_service import create_notification
 
 settings = get_settings()
 
 ALLOWED_TASK_TRANSITIONS: dict[str, set[str]] = {
     "pending": {"assigned", "cancelled"},
-    "assigned": {"accepted", "in_progress", "assigned", "cancelled"},
-    "accepted": {"in_progress", "assigned", "cancelled"},
-    "in_progress": {"submitted", "assigned", "cancelled"},
+    "assigned": {"accepted", "in_progress", "paused", "assigned", "cancelled"},
+    "accepted": {"in_progress", "paused", "assigned", "cancelled"},
+    "in_progress": {"submitted", "paused", "assigned", "cancelled"},
+    "paused": {"assigned", "accepted", "in_progress", "cancelled"},
     "submitted": {"under_review", "completed", "rejected"},
     "under_review": {"completed", "rejected", "in_progress"},
     "rejected": {"in_progress", "assigned", "cancelled"},
@@ -42,7 +44,7 @@ ALLOWED_TASK_TRANSITIONS: dict[str, set[str]] = {
     "cancelled": set(),
 }
 
-WORKER_ALLOWED_TARGETS = {"accepted", "in_progress", "submitted"}
+WORKER_ALLOWED_TARGETS = {"accepted", "in_progress", "paused", "submitted"}
 
 
 def validate_task_transition(current_status: str, new_status: str, role_name: str) -> None:
@@ -89,6 +91,7 @@ def _serialize_task(
     *,
     notification_status: str = "pending",
     notification_error: str | None = None,
+    assignment_group_worker_ids: list[uuid.UUID] | None = None,
 ) -> TaskSummary:
     now = datetime.now(timezone.utc)
     is_overdue = bool(
@@ -106,6 +109,7 @@ def _serialize_task(
         parent_campaign_id=parent_campaign_id,
         parent_campaign_title=parent_campaign_title,
         survey_version_id=task.survey_version_id,
+        assignment_group_worker_ids=assignment_group_worker_ids or [],
         team_id=task.team_id,
         team_name=task.team.name if task.team else None,
         assigned_to_id=task.assigned_to_id,
@@ -113,15 +117,20 @@ def _serialize_task(
         assigned_to_email=getattr(assigned_to, "email", None) if assigned_to else None,
         location_id=task.location_id,
         location_name=location.name if location else None,
+        location_state=getattr(location, "state", None) if location else None,
         location_district=getattr(location, "district", None) if location else None,
         location_constituency=getattr(location, "constituency", None) if location else None,
         location_latitude=location.latitude if location else None,
         location_longitude=location.longitude if location else None,
         location_radius_meters=location.radius_meters if location else None,
+        location_boundary_geojson=getattr(location, "boundary_geojson", None) if location else None,
         title=task.title,
         instructions=task.instructions,
         priority=task.priority,
         status=task.status,
+        assignment_group_id=getattr(task, "assignment_group_id", None),
+        start_at=getattr(task, "start_at", None),
+        assigned_at=getattr(task, "assigned_at", None),
         deadline=task.deadline,
         is_overdue=is_overdue,
         notification_status=notification_status,  # type: ignore[arg-type]
@@ -162,6 +171,33 @@ async def _load_task_notification_statuses(
         else:
             meta = log.metadata_json if isinstance(log.metadata_json, dict) else {}
             out[log.resource_id] = ("failed", meta.get("error"))
+    outbox_rows = []
+    if isinstance(db, AsyncSession):
+        outbox_rows = list(
+            (
+                await db.scalars(
+                    select(EmailOutbox)
+                    .where(
+                        EmailOutbox.task_id.in_(task_ids),
+                        EmailOutbox.event_type == "task_assigned",
+                    )
+                    .order_by(EmailOutbox.created_at.desc())
+                )
+            ).all()
+        )
+    outbox_keys: set[str] = set()
+    for row in outbox_rows:
+        key = str(row.task_id)
+        if key in outbox_keys:
+            continue
+        outbox_keys.add(key)
+        out[key] = (
+            ("sent", None)
+            if row.status == "sent"
+            else ("failed", row.last_error)
+            if row.status == "failed"
+            else ("pending", None)
+        )
     return out
 
 
@@ -172,52 +208,195 @@ async def _send_task_assignment_notification_email(
     actor: User,
     worker: User,
     ip_address: str | None,
+    force_resend: bool = False,
 ) -> tuple[bool, str | None]:
-    _, main_campaign_title = _resolve_task_parent_campaign(task)
+    _, campaign_title = _resolve_task_parent_campaign(task)
     survey_title = task.survey.title if getattr(task, "survey", None) else "Survey"
-    team = getattr(task, "team", None)
-    if team is None and task.team_id is not None:
-        team = await db.scalar(select(Team).where(Team.id == task.team_id))
     location = getattr(task, "location", None)
     if location is None and task.location_id is not None:
         location = await db.scalar(
             select(SurveyLocation).where(SurveyLocation.id == task.location_id)
         )
-    sup_name = team.supervisor.full_name if team and getattr(team, "supervisor", None) else None
-    deadline_str = task.deadline.strftime("%Y-%m-%d %H:%M UTC") if task.deadline else None
-    login_link = f"{settings.FRONTEND_URL.rstrip('/')}/login"
-
-    sent, err_summary = await send_task_assignment_email(
+    event_time = getattr(task, "assigned_at", None) or task.created_at
+    event_key = f"assignment:{task.id}:{worker.id}:{event_time.isoformat()}"
+    if force_resend:
+        event_key = f"{event_key}:resend:{uuid.uuid4()}"
+    area_parts = [
+        getattr(location, "name", None),
+        getattr(location, "constituency", None),
+        getattr(location, "district", None),
+        getattr(location, "state", None),
+    ]
+    task_link = f"{settings.FRONTEND_URL.rstrip('/')}/worker/tasks/{task.id}/conduct"
+    body = "\n".join(
+        [
+            f"Hello {worker.full_name},",
+            "",
+            "A new field survey task has been assigned to you.",
+            f"Assigned by: {getattr(actor, 'full_name', None) or actor.email}",
+            f"Campaign: {campaign_title or survey_title}",
+            f"Survey/questionnaire: {survey_title}",
+            f"Task: {task.title}",
+            f"Assigned area: {', '.join(part for part in area_parts if part) or 'Not specified'}",
+            f"Assignment date: {event_time.strftime('%Y-%m-%d %H:%M UTC')}",
+            f"Start date: {task.start_at.strftime('%Y-%m-%d %H:%M UTC') if getattr(task, 'start_at', None) else 'Not specified'}",
+            f"Deadline: {task.deadline.strftime('%Y-%m-%d %H:%M UTC') if task.deadline else 'Not specified'}",
+            f"Instructions: {task.instructions or 'Open SurveySphere to review the task.'}",
+            "",
+            "Sign in securely to open your assigned task:",
+            task_link,
+        ]
+    )
+    await enqueue_email(
+        db,
+        event_key=event_key,
+        event_type="task_assigned",
+        recipient_user_id=worker.id,
+        task_id=task.id,
         recipient_email=worker.email,
-        worker_name=worker.full_name,
-        assigned_by_name=getattr(actor, "full_name", None) or actor.email,
-        task_title=task.title,
-        main_campaign_title=main_campaign_title or survey_title,
-        survey_title=survey_title,
-        priority=task.priority,
-        deadline_str=deadline_str,
-        team_name=team.name if team else None,
-        district=getattr(location, "district", None) if location else None,
-        constituency=getattr(location, "constituency", None) if location else None,
-        area_name=getattr(location, "name", None) if location else None,
-        supervisor_name=sup_name,
-        instructions=task.instructions,
-        login_link=login_link,
+        subject=f"New Survey Task Assigned — {settings.APP_NAME}",
+        body=body,
     )
     await record_audit_log(
         db,
         actor_id=actor.id,
-        action="tasks.assignment_email_sent" if sent else "tasks.assignment_email_failed",
+        action="tasks.assignment_email_queued",
         resource_type="task",
         resource_id=str(task.id),
         metadata={
             "recipient_user_id": str(worker.id),
-            "status": "sent" if sent else "failed",
-            "error": err_summary,
+            "status": "pending",
         },
         ip_address=ip_address,
     )
-    return sent, err_summary
+    return True, None
+
+
+async def _schedule_task_reminders(
+    db: AsyncSession, *, task: Task, worker: User
+) -> None:
+    assigned_at = getattr(task, "assigned_at", None) or task.created_at
+    assignment_key = assigned_at.isoformat()
+    revision = uuid.uuid4()
+    now = datetime.now(timezone.utc)
+    start_at = getattr(task, "start_at", None)
+    if start_at and start_at > now:
+        await _queue_task_email(
+            db,
+            task=task,
+            worker=worker,
+            event_type="task_start_reminder",
+            event_key=f"start-reminder:{task.id}:{worker.id}:{assignment_key}:{revision}",
+            event_note="Your assigned fieldwork is scheduled to start soon.",
+            available_at=max(now, start_at - timedelta(hours=settings.TASK_START_REMINDER_HOURS)),
+        )
+    if task.deadline and task.deadline > now:
+        await _queue_task_email(
+            db,
+            task=task,
+            worker=worker,
+            event_type="task_deadline_reminder",
+            event_key=f"deadline-reminder:{task.id}:{worker.id}:{assignment_key}:{revision}",
+            event_note="Your assigned survey task deadline is approaching.",
+            available_at=max(now, task.deadline - timedelta(hours=settings.TASK_DEADLINE_REMINDER_HOURS)),
+        )
+
+
+async def _queue_task_email(
+    db: AsyncSession,
+    *,
+    task: Task,
+    worker: User,
+    event_type: str,
+    event_key: str,
+    event_note: str,
+    available_at: datetime | None = None,
+) -> None:
+    _, campaign_title = _resolve_task_parent_campaign(task)
+    survey_title = task.survey.title if getattr(task, "survey", None) else "Survey"
+    location = getattr(task, "location", None)
+    if location is None and task.location_id is not None:
+        location = await db.scalar(
+            select(SurveyLocation).where(SurveyLocation.id == task.location_id)
+        )
+    area_parts = [
+        getattr(location, "name", None),
+        getattr(location, "constituency", None),
+        getattr(location, "district", None),
+        getattr(location, "state", None),
+    ]
+    event_subjects = {
+        "task_updated": "Survey Task Updated",
+        "task_reassigned": "Survey Task Assignment Changed",
+        "task_cancelled": "Survey Task Cancelled",
+        "task_started": "Survey Task Started",
+        "task_submitted": "Survey Submission Received",
+        "task_completed": "Survey Task Completed",
+        "task_paused": "Survey Task Paused",
+        "task_start_reminder": "Upcoming Survey Task",
+        "task_deadline_reminder": "Survey Deadline Reminder",
+        "response_approved": "Survey Response Approved",
+        "response_rejected": "Survey Response Requires Review",
+        "response_correction_requested": "Survey Correction Requested",
+    }
+    task_link = f"{settings.FRONTEND_URL.rstrip('/')}/worker/tasks/{task.id}/conduct"
+    body = "\n".join(
+        [
+            f"Hello {worker.full_name},",
+            "",
+            event_note,
+            f"Task: {task.title}",
+            f"Campaign: {campaign_title or survey_title}",
+            f"Survey/questionnaire: {survey_title}",
+            f"Assigned area: {', '.join(part for part in area_parts if part) or 'Not specified'}",
+            f"Start date: {getattr(task, 'start_at', None).strftime('%Y-%m-%d %H:%M UTC') if getattr(task, 'start_at', None) else 'Not specified'}",
+            f"Deadline: {task.deadline.strftime('%Y-%m-%d %H:%M UTC') if task.deadline else 'Not specified'}",
+            f"Instructions: {task.instructions or 'Open SurveySphere to review the task.'}",
+            "",
+            "Sign in securely to view the task:",
+            task_link,
+        ]
+    )
+    await enqueue_email(
+        db,
+        event_key=event_key,
+        event_type=event_type,
+        recipient_user_id=worker.id,
+        task_id=task.id,
+        recipient_email=worker.email,
+        subject=f"{event_subjects.get(event_type, 'Survey Task Update')} — {settings.APP_NAME}",
+        body=body,
+        available_at=available_at,
+    )
+
+
+async def notify_task_worker_event(
+    db: AsyncSession,
+    *,
+    task: Task,
+    worker: User,
+    event_type: str,
+    event_note: str,
+    event_key: str,
+    available_at: datetime | None = None,
+) -> None:
+    await create_notification(
+        db,
+        user_id=worker.id,
+        notif_type=event_type,
+        title=event_type.replace("_", " ").title(),
+        body=event_note,
+        link_url=f"/worker/tasks/{task.id}/conduct",
+    )
+    await _queue_task_email(
+        db,
+        task=task,
+        worker=worker,
+        event_type=event_type,
+        event_key=event_key,
+        event_note=event_note,
+        available_at=available_at,
+    )
 
 
 async def is_supervisor_task_assignment_allowed(db: AsyncSession) -> bool:
@@ -337,11 +516,36 @@ async def list_tasks(
 
     rows = list((await db.scalars(stmt)).all())
     notif_map = await _load_task_notification_statuses(db, [t.id for t in rows])
+    group_worker_ids: dict[uuid.UUID, list[uuid.UUID]] = {}
+    if role in {ROLE_ADMIN, ROLE_SUPERVISOR}:
+        group_ids = {t.assignment_group_id for t in rows if t.assignment_group_id is not None}
+        if group_ids:
+            grouped = list(
+                (
+                    await db.execute(
+                        select(Task.assignment_group_id, Task.assigned_to_id).where(
+                            Task.assignment_group_id.in_(group_ids),
+                            Task.status.not_in(["cancelled", "completed"]),
+                            Task.assigned_to_id.is_not(None),
+                        )
+                    )
+                ).all()
+            )
+            for group_id, worker_id in grouped:
+                if group_id is not None and worker_id is not None:
+                    group_worker_ids.setdefault(group_id, []).append(worker_id)
     return [
         _serialize_task(
             t,
             notification_status=notif_map.get(str(t.id), ("pending", None))[0],
             notification_error=notif_map.get(str(t.id), ("pending", None))[1],
+            assignment_group_worker_ids=(
+                group_worker_ids.get(t.assignment_group_id, [])
+                if t.assignment_group_id is not None
+                else ([t.assigned_to_id] if t.assigned_to_id else [])
+            )
+            if role in {ROLE_ADMIN, ROLE_SUPERVISOR}
+            else [],
         )
         for t in rows
     ]
@@ -352,11 +556,53 @@ async def get_task_detail(
 ) -> TaskDetailResponse:
     task = await _load_task(db, task_id)
     await _authorize_task_scope(db, task, actor)
+    role = actor.role.name if actor.role else ""
     notif_map = await _load_task_notification_statuses(db, [task.id])
     notif_status, notif_error = notif_map.get(str(task.id), ("pending", None))
     summary = _serialize_task(
-        task, notification_status=notif_status, notification_error=notif_error
+        task,
+        notification_status=notif_status,
+        notification_error=notif_error,
+        assignment_group_worker_ids=(
+            list(
+                (
+                    await db.scalars(
+                        select(Task.assigned_to_id).where(
+                            Task.assignment_group_id == task.assignment_group_id,
+                            Task.status.not_in(["cancelled", "completed"]),
+                            Task.assigned_to_id.is_not(None),
+                        )
+                    )
+                ).all()
+            )
+            if role in {ROLE_ADMIN, ROLE_SUPERVISOR}
+            and getattr(task, "assignment_group_id", None)
+            else ([task.assigned_to_id] if role in {ROLE_ADMIN, ROLE_SUPERVISOR} and task.assigned_to_id else [])
+        ),
     )
+    notification_history = []
+    if isinstance(db, AsyncSession):
+        notification_rows = list(
+            (
+                await db.scalars(
+                    select(EmailOutbox)
+                    .where(EmailOutbox.task_id == task.id)
+                    .order_by(EmailOutbox.created_at.desc())
+                    .limit(50)
+                )
+            ).all()
+        )
+        notification_history = [
+            {
+                "event_type": row.event_type,
+                "status": row.status,
+                "attempts": row.attempts,
+                "available_at": row.available_at,
+                "sent_at": row.sent_at,
+                "last_error": row.last_error,
+            }
+            for row in notification_rows
+        ]
     return TaskDetailResponse(
         **summary.model_dump(),
         history=[
@@ -370,6 +616,7 @@ async def get_task_detail(
             )
             for h in task.history
         ],
+        notification_history=notification_history,
     )
 
 
@@ -410,6 +657,10 @@ async def _resolve_and_validate_parent_campaign(
 async def create_task(
     db: AsyncSession, *, payload: TaskCreateRequest, actor: User, ip_address: str | None
 ) -> TaskDetailResponse:
+    worker_ids = list(payload.assigned_to_ids)
+    if payload.assigned_to_id is not None and payload.assigned_to_id not in worker_ids:
+        worker_ids.append(payload.assigned_to_id)
+
     survey = await db.scalar(
         select(Survey).where(Survey.id == payload.survey_id, Survey.deleted_at.is_(None))
     )
@@ -443,15 +694,15 @@ async def create_task(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="You can only create tasks for surveys assigned to you",
             )
-        if payload.assigned_to_id is not None and not await is_supervisor_task_assignment_allowed(db):
+        if worker_ids and not await is_supervisor_task_assignment_allowed(db):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Supervisors are not permitted to assign tasks unless enabled by an administrator",
             )
 
-    assigned_worker: User | None = None
-    if payload.assigned_to_id is not None:
-        assigned_worker = await _validate_active_worker(db, payload.assigned_to_id)
+    workers: list[User] = []
+    for worker_id in worker_ids:
+        workers.append(await _validate_active_worker(db, worker_id))
 
     if payload.location_id is not None:
         loc_exists = await db.scalar(
@@ -463,57 +714,65 @@ async def create_task(
                 detail="Selected survey area/location was not found",
             )
 
-    initial_status = "assigned" if payload.assigned_to_id else "pending"
-    task = Task(
-        survey_id=survey.id,
-        parent_campaign_id=parent_campaign.id,
-        survey_version_id=published_version.id,
-        team_id=payload.team_id,
-        assigned_to_id=payload.assigned_to_id,
-        assigned_by_id=actor.id,
-        location_id=payload.location_id,
-        title=payload.title.strip(),
-        instructions=payload.instructions,
-        priority=payload.priority,
-        status=initial_status,
-        deadline=payload.deadline,
-    )
-    db.add(task)
-    await db.flush()
-
-    db.add(
-        TaskHistory(
-            task_id=task.id,
-            changed_by_id=actor.id,
-            from_status=None,
-            to_status=initial_status,
-            note="Task created",
+    initial_status = "assigned" if workers else "pending"
+    assignment_group_id = uuid.uuid4() if len(workers) > 1 else None
+    assigned_at = datetime.now(timezone.utc) if workers else None
+    created_tasks: list[Task] = []
+    targets: list[User | None] = workers or [None]
+    for worker in targets:
+        task = Task(
+            survey_id=survey.id,
+            parent_campaign_id=parent_campaign.id,
+            survey_version_id=published_version.id,
+            team_id=payload.team_id,
+            assigned_to_id=worker.id if worker else None,
+            assigned_by_id=actor.id,
+            assignment_group_id=assignment_group_id,
+            location_id=payload.location_id,
+            title=payload.title.strip(),
+            instructions=payload.instructions,
+            priority=payload.priority,
+            status=initial_status,
+            start_at=payload.start_at,
+            assigned_at=assigned_at,
+            deadline=payload.deadline,
         )
-    )
-    await record_audit_log(
-        db,
-        actor_id=actor.id,
-        action="tasks.created",
-        resource_type="task",
-        resource_id=str(task.id),
-        ip_address=ip_address,
-    )
-    if task.assigned_to_id:
-        await create_notification(
+        db.add(task)
+        await db.flush()
+        created_tasks.append(task)
+        db.add(
+            TaskHistory(
+                task_id=task.id,
+                changed_by_id=actor.id,
+                from_status=None,
+                to_status=initial_status,
+                note="Task created and assigned" if worker else "Task created",
+            )
+        )
+        await record_audit_log(
             db,
-            user_id=task.assigned_to_id,
-            notif_type="task_assigned",
-            title="New Task Assigned",
-            body=f"You have been assigned: {task.title}",
-            link_url="/worker/tasks",
+            actor_id=actor.id,
+            action="tasks.created",
+            resource_type="task",
+            resource_id=str(task.id),
+            metadata={"assignment_group_id": str(assignment_group_id) if assignment_group_id else None},
+            ip_address=ip_address,
         )
+        if worker is not None:
+            await create_notification(
+                db,
+                user_id=worker.id,
+                notif_type="task_assigned",
+                title="New Task Assigned",
+                body=f"You have been assigned: {task.title}",
+                link_url=f"/worker/tasks/{task.id}/conduct",
+            )
+            await _send_task_assignment_notification_email(
+                db, task=task, actor=actor, worker=worker, ip_address=ip_address
+            )
+            await _schedule_task_reminders(db, task=task, worker=worker)
     await db.commit()
-    if assigned_worker is not None:
-        await _send_task_assignment_notification_email(
-            db, task=task, actor=actor, worker=assigned_worker, ip_address=ip_address
-        )
-        await db.commit()
-    return await get_task_detail(db, task_id=task.id, actor=actor)
+    return await get_task_detail(db, task_id=created_tasks[0].id, actor=actor)
 
 
 async def update_task(
@@ -525,10 +784,79 @@ async def update_task(
 ) -> TaskDetailResponse:
     task = await _load_task(db, task_id)
     await _authorize_task_scope(db, task, actor)
-    for field in ("title", "instructions", "priority", "deadline", "location_id"):
-        val = getattr(payload, field)
-        if val is not None:
-            setattr(task, field, val.strip() if isinstance(val, str) else val)
+    if task.status in {"completed", "cancelled"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Completed or cancelled tasks cannot be edited",
+        )
+    tasks = [task]
+    if task.assignment_group_id is not None:
+        tasks = list(
+            (
+                await db.scalars(
+                    select(Task).where(
+                        Task.assignment_group_id == task.assignment_group_id,
+                        Task.status.not_in(["cancelled", "completed"]),
+                    )
+                )
+            ).all()
+        )
+    fields = ("title", "instructions", "priority", "start_at", "deadline", "location_id")
+    changes = {
+        field: getattr(payload, field)
+        for field in fields
+        if getattr(payload, field) is not None
+    }
+    changed = False
+    for grouped_task in tasks:
+        for field, value in changes.items():
+            normalized = value.strip() if isinstance(value, str) else value
+            if getattr(grouped_task, field) != normalized:
+                setattr(grouped_task, field, normalized)
+                changed = True
+    if changed:
+        db.add(
+            TaskHistory(
+                task_id=task.id,
+                changed_by_id=actor.id,
+                from_status=task.status,
+                to_status=task.status,
+                note="Task details updated",
+            )
+        )
+        await record_audit_log(
+            db,
+            actor_id=actor.id,
+            action="tasks.updated",
+            resource_type="task",
+            resource_id=str(task.id),
+            metadata={"fields": sorted(changes)},
+        )
+        task_ids = [item.id for item in tasks]
+        await db.execute(
+            update(EmailOutbox)
+            .where(
+                EmailOutbox.task_id.in_(task_ids),
+                EmailOutbox.status == "pending",
+                EmailOutbox.event_type.in_(
+                    ["task_start_reminder", "task_deadline_reminder"]
+                ),
+            )
+            .values(status="cancelled")
+        )
+        for grouped_task in tasks:
+            worker = grouped_task.assigned_to
+            if worker is None:
+                continue
+            await notify_task_worker_event(
+                db,
+                task=grouped_task,
+                worker=worker,
+                event_type="task_updated",
+                event_note="The task area, dates, instructions, or details have been updated.",
+                event_key=f"task-updated:{grouped_task.id}:{uuid.uuid4()}",
+            )
+            await _schedule_task_reminders(db, task=grouped_task, worker=worker)
     await db.commit()
     return await get_task_detail(db, task_id=task.id, actor=actor)
 
@@ -561,69 +889,226 @@ async def assign_task(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Completed or cancelled tasks cannot be assigned or reassigned",
         )
-    if payload.team_id is None and payload.assigned_to_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Select an active field worker or team to update task assignment",
-        )
-
+    selection_provided = payload.assigned_to_ids is not None or payload.assigned_to_id is not None
+    desired_ids = payload.assigned_to_ids
+    if desired_ids is None:
+        desired_ids = [payload.assigned_to_id] if payload.assigned_to_id else []
+    elif payload.assigned_to_id and payload.assigned_to_id not in desired_ids:
+        desired_ids = [*desired_ids, payload.assigned_to_id]
+    parent_campaign = None
+    parent_changed = False
     if payload.parent_campaign_id is not None and task.survey is not None:
         parent_campaign = await _resolve_and_validate_parent_campaign(
             db, survey=task.survey, requested_parent_id=payload.parent_campaign_id
         )
+        parent_changed = task.parent_campaign_id != parent_campaign.id
         task.parent_campaign_id = parent_campaign.id
         task.parent_campaign = parent_campaign
 
-    prev_status = task.status
-    prev_assigned_to_id = task.assigned_to_id
+    team_changed = payload.team_id is not None and task.team_id != payload.team_id
     if payload.team_id is not None:
         task.team_id = payload.team_id
-    if payload.assigned_to_id is not None:
-        worker = await _validate_active_worker(db, payload.assigned_to_id)
-        task.assigned_to_id = worker.id
-        task.assigned_to = worker
-        if task.status in {"pending", "rejected"}:
-            task.status = "assigned"
-
-    db.add(
-        TaskHistory(
-            task_id=task.id,
-            changed_by_id=actor.id,
-            from_status=prev_status,
-            to_status=task.status,
-            note=payload.note or "Task assignment updated",
-        )
+    group_id = getattr(task, "assignment_group_id", None) or task.id
+    task.assignment_group_id = group_id
+    group_tasks = list(
+        (
+            await db.scalars(
+                select(Task).where(Task.assignment_group_id == group_id)
+            )
+        ).all()
     )
+    if task not in group_tasks:
+        group_tasks.append(task)
+    previous_active_worker_ids = {
+        row.assigned_to_id
+        for row in group_tasks
+        if row.assigned_to_id is not None and row.status not in {"cancelled", "completed"}
+    }
+    if not selection_provided:
+        desired_ids = [
+            row.assigned_to_id
+            for row in group_tasks
+            if row.assigned_to_id is not None and row.status != "cancelled"
+        ]
+    if payload.team_id is None and not desired_ids and task.team_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select an active field worker or team to update task assignment",
+        )
+    workers = {
+        worker_id: await _validate_active_worker(db, worker_id)
+        for worker_id in desired_ids
+    }
+
+    for row in group_tasks:
+        if row.assigned_to_id is None or row.assigned_to_id in workers:
+            row.team_id = task.team_id
+            if parent_changed:
+                row.parent_campaign_id = task.parent_campaign_id
+                row.parent_campaign = parent_campaign
+
+    for row in group_tasks:
+        worker_id = row.assigned_to_id
+        if worker_id is None or worker_id in workers or row.status in {"cancelled", "completed"}:
+            continue
+        previous_status = row.status
+        row.status = "cancelled"
+        row.completed_at = None
+        await db.execute(
+            update(EmailOutbox)
+            .where(
+                EmailOutbox.task_id == row.id,
+                EmailOutbox.status == "pending",
+                EmailOutbox.event_type.in_(
+                    ["task_start_reminder", "task_deadline_reminder"]
+                ),
+            )
+            .values(status="cancelled")
+        )
+        db.add(
+            TaskHistory(
+                task_id=row.id,
+                changed_by_id=actor.id,
+                from_status=previous_status,
+                to_status="cancelled",
+                note=payload.note or "Assignment removed",
+            )
+        )
+        previous_worker = row.assigned_to
+        if previous_worker is not None:
+            await notify_task_worker_event(
+                db,
+                task=row,
+                worker=previous_worker,
+                event_type="task_cancelled",
+                event_note="This assignment has been cancelled or reassigned by an administrator.",
+                event_key=f"task-cancelled:{row.id}:{uuid.uuid4()}",
+            )
+
+    newly_assigned_task_ids: set[uuid.UUID] = set()
+    for worker_id, worker in workers.items():
+        existing = next(
+            (row for row in group_tasks if row.assigned_to_id == worker_id), None
+        )
+        if existing is not None and existing.status != "cancelled":
+            continue
+        previous_status = existing.status if existing is not None else None
+        if existing is None:
+            if task.assigned_to_id is None and not any(
+                row.assigned_to_id is not None for row in group_tasks
+            ):
+                existing = task
+                existing.assigned_to_id = worker.id
+                existing.assignment_group_id = group_id
+                existing.status = "assigned"
+                existing.assigned_by_id = actor.id
+                existing.assigned_at = datetime.now(timezone.utc)
+            else:
+                existing = Task(
+                    survey_id=task.survey_id,
+                    survey=task.survey,
+                    parent_campaign_id=getattr(task, "parent_campaign_id", None),
+                    parent_campaign=getattr(task, "parent_campaign", None),
+                    survey_version_id=task.survey_version_id,
+                    team_id=task.team_id,
+                    team=task.team,
+                    assigned_to_id=worker.id,
+                    assigned_by_id=actor.id,
+                    assignment_group_id=group_id,
+                    location_id=task.location_id,
+                    location=task.location,
+                    title=task.title,
+                    instructions=task.instructions,
+                    priority=task.priority,
+                    status="assigned",
+                    start_at=getattr(task, "start_at", None),
+                    assigned_at=datetime.now(timezone.utc),
+                    deadline=task.deadline,
+                )
+                db.add(existing)
+                await db.flush()
+                group_tasks.append(existing)
+        else:
+            existing.status = "assigned"
+            existing.assigned_by_id = actor.id
+            existing.assigned_at = datetime.now(timezone.utc)
+            existing.completed_at = None
+        existing.assigned_to = worker
+        newly_assigned_task_ids.add(existing.id)
+        db.add(
+            TaskHistory(
+                task_id=existing.id,
+                changed_by_id=actor.id,
+                from_status=previous_status,
+                to_status="assigned",
+                note=payload.note or "Task assigned",
+            )
+        )
+        await create_notification(
+            db,
+            user_id=worker.id,
+            notif_type="task_assigned",
+            title="New Task Assigned",
+            body=f"You have been assigned: {existing.title}",
+            link_url=f"/worker/tasks/{existing.id}/conduct",
+        )
+        await _send_task_assignment_notification_email(
+            db, task=existing, actor=actor, worker=worker, ip_address=ip_address
+        )
+        await _schedule_task_reminders(db, task=existing, worker=worker)
+
+    active_rows = [
+        row for row in group_tasks if row.status not in {"cancelled", "completed"}
+    ]
+    for row in active_rows:
+        row.assignment_group_id = group_id
+        if (
+            (parent_changed or team_changed)
+            and row.assigned_to_id in previous_active_worker_ids
+            and row.id not in newly_assigned_task_ids
+            and row.assigned_to is not None
+        ):
+            await notify_task_worker_event(
+                db,
+                task=row,
+                worker=row.assigned_to,
+                event_type="task_updated",
+                event_note="The team or campaign details for your assignment have changed.",
+                event_key=f"task-assignment-updated:{row.id}:{uuid.uuid4()}",
+            )
+            db.add(
+                TaskHistory(
+                    task_id=row.id,
+                    changed_by_id=actor.id,
+                    from_status=row.status,
+                    to_status=row.status,
+                    note="Team or campaign details updated",
+                )
+            )
     await record_audit_log(
         db,
         actor_id=actor.id,
         action="tasks.assigned",
         resource_type="task",
         resource_id=str(task.id),
-        metadata={"assigned_to_id": str(payload.assigned_to_id) if payload.assigned_to_id else None},
+        metadata={
+            "assignment_group_id": str(group_id),
+            "assigned_to_ids": [str(worker_id) for worker_id in desired_ids],
+            "team_id": str(task.team_id) if task.team_id else None,
+            "parent_campaign_id": (
+                str(getattr(task, "parent_campaign_id", None))
+                if getattr(task, "parent_campaign_id", None)
+                else None
+            ),
+            "team_changed": team_changed,
+            "parent_campaign_changed": parent_changed,
+        },
         ip_address=ip_address,
     )
-    should_send_email = (
-        payload.assigned_to_id is not None
-        and task.assigned_to_id != prev_assigned_to_id
-        and task.assigned_to is not None
-    )
-    if payload.assigned_to_id is not None and task.assigned_to_id != prev_assigned_to_id:
-        await create_notification(
-            db,
-            user_id=task.assigned_to_id,
-            notif_type="task_assigned",
-            title="New Task Assigned",
-            body=f"You have been assigned: {task.title}",
-            link_url="/worker/tasks",
-        )
     await db.commit()
-    if should_send_email and task.assigned_to is not None:
-        await _send_task_assignment_notification_email(
-            db, task=task, actor=actor, worker=task.assigned_to, ip_address=ip_address
-        )
-        await db.commit()
-    return await get_task_detail(db, task_id=task.id, actor=actor)
+    return await get_task_detail(
+        db, task_id=active_rows[0].id if active_rows else task.id, actor=actor
+    )
 
 
 async def resend_task_assignment_notification(
@@ -647,7 +1132,12 @@ async def resend_task_assignment_notification(
             detail="Task does not have an assigned field worker",
         )
     await _send_task_assignment_notification_email(
-        db, task=task, actor=actor, worker=task.assigned_to, ip_address=ip_address
+        db,
+        task=task,
+        actor=actor,
+        worker=task.assigned_to,
+        ip_address=ip_address,
+        force_resend=True,
     )
     await db.commit()
     return await get_task_detail(db, task_id=task.id, actor=actor)
@@ -671,10 +1161,24 @@ async def change_task_status(
     task.status = new_status
     if new_status == "completed":
         task.completed_at = datetime.now(timezone.utc)
-    if new_status in {"completed", "cancelled"}:
+    if new_status in {"paused", "submitted", "under_review", "completed", "cancelled"}:
         from app.services.tracking_service import stop_active_sessions_for_task
 
-        await stop_active_sessions_for_task(db, task_id=task.id, actor_id=actor.id)
+        await stop_active_sessions_for_task(
+            db, task_id=task.id, actor_id=actor.id, task_status=new_status
+        )
+    if new_status in {"paused", "completed", "cancelled", "submitted"}:
+        await db.execute(
+            update(EmailOutbox)
+            .where(
+                EmailOutbox.task_id == task.id,
+                EmailOutbox.status == "pending",
+                EmailOutbox.event_type.in_(
+                    ["task_start_reminder", "task_deadline_reminder"]
+                ),
+            )
+            .values(status="cancelled")
+        )
 
     db.add(
         TaskHistory(
@@ -694,6 +1198,33 @@ async def change_task_status(
         metadata={"from": prev, "to": new_status},
         ip_address=ip_address,
     )
+    worker = task.assigned_to
+    event_types = {
+        "in_progress": ("task_started", "Your assigned fieldwork is now active."),
+        "paused": ("task_paused", "Your task is paused. Location tracking has stopped."),
+        "cancelled": ("task_cancelled", "Your task assignment has been cancelled."),
+        "submitted": ("task_submitted", "Your task submission has been recorded."),
+        "completed": ("task_completed", "Your task has been marked complete."),
+    }
+    if worker is not None and new_status in event_types:
+        event_type, event_note = event_types[new_status]
+        await notify_task_worker_event(
+            db,
+            task=task,
+            worker=worker,
+            event_type=event_type,
+            event_note=event_note,
+            event_key=f"task-status:{task.id}:{uuid.uuid4()}",
+        )
+    if new_status in {"submitted", "completed", "rejected"}:
+        await create_notification(
+            db,
+            user_id=task.assigned_by_id,
+            notif_type=f"task_{new_status}",
+            title=f"Task {new_status.replace('_', ' ').title()}",
+            body=f"{task.title} was marked {new_status.replace('_', ' ')}.",
+            link_url="/admin/tasks",
+        )
     await db.commit()
     return await get_task_detail(db, task_id=task.id, actor=actor)
 
@@ -756,7 +1287,7 @@ async def recommend_workers_for_task(
                 await db.scalar(
                     select(func.count(Task.id)).where(
                         Task.assigned_to_id == w.id,
-                        Task.status.in_(["assigned", "accepted", "in_progress"]),
+                        Task.status.in_(["assigned", "accepted", "in_progress", "paused"]),
                     )
                 )
             )

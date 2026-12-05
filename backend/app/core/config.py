@@ -80,6 +80,8 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     REMEMBER_ME_REFRESH_DAYS: int = 30
     PASSWORD_RESET_EXPIRE_MINUTES: int = 30
+    TASK_START_REMINDER_HOURS: int = 24
+    TASK_DEADLINE_REMINDER_HOURS: int = 24
 
     # Rate Limiting
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 5

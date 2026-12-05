@@ -17,6 +17,7 @@ from app.models.team import Team
 from app.models.user import User
 from app.services.audit_service import record_audit_log
 from app.services.notification_service import create_notification
+from app.services.task_service import notify_task_worker_event
 from app.services.task_service import haversine_km
 
 
@@ -424,7 +425,9 @@ async def review_survey_response(
             task.completed_at = datetime.now(timezone.utc)
             from app.services.tracking_service import stop_active_sessions_for_task
 
-            await stop_active_sessions_for_task(db, task_id=task.id, actor_id=reviewer.id)
+            await stop_active_sessions_for_task(
+                db, task_id=task.id, actor_id=reviewer.id, task_status=task.status
+            )
         elif decision in ("rejected", "correction_requested"):
             task.status = "rejected"
         db.add(
@@ -451,14 +454,29 @@ async def review_survey_response(
         if decision == "approved"
         else ("correction_requested" if decision == "correction_requested" else "response_rejected")
     )
-    await create_notification(
-        db,
-        user_id=resp.worker_id,
-        notif_type=notif_type,
-        title=f"Response {decision.replace('_', ' ').title()}",
-        body=reason,
-        link_url="/worker/submissions",
-    )
+    response_event_type = {
+        "approved": "response_approved",
+        "rejected": "response_rejected",
+        "correction_requested": "response_correction_requested",
+    }[decision]
+    if task is not None and resp.worker is not None:
+        await notify_task_worker_event(
+            db,
+            task=task,
+            worker=resp.worker,
+            event_type=response_event_type,
+            event_note=reason,
+            event_key=f"response-review:{resp.id}:{decision}:{uuid.uuid4()}",
+        )
+    else:
+        await create_notification(
+            db,
+            user_id=resp.worker_id,
+            notif_type=notif_type,
+            title=f"Response {decision.replace('_', ' ').title()}",
+            body=reason,
+            link_url="/worker/submissions",
+        )
     await db.commit()
     reloaded = await db.scalar(
         select(SurveyResponse)

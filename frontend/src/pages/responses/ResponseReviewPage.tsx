@@ -28,6 +28,11 @@ interface ResponseFull {
   status: string;
   submitted_at: string | null;
   duration_seconds: number | null;
+  gps_latitude: number | null;
+  gps_longitude: number | null;
+  gps_accuracy_meters: number | null;
+  location_verification_status: string | null;
+  location_verification_details: Record<string, unknown> | null;
   is_offline_sync: boolean;
   quality_score: number | null;
   risk_level: string | null;
@@ -161,6 +166,12 @@ export default function ResponseReviewPage() {
                   Worker: {r.worker_name || 'Field Worker'} · Status: {r.status} · Risk:{' '}
                   <strong className="uppercase">{r.risk_level ?? 'n/a'}</strong>
                 </p>
+                {r.location_verification_status &&
+                  !['inside_area', 'not_configured'].includes(r.location_verification_status) && (
+                    <p className="mt-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                      Location review: {r.location_verification_status.replace('_', ' ')}
+                    </p>
+                  )}
               </button>
             ))
           )}
@@ -183,6 +194,37 @@ export default function ResponseReviewPage() {
                 <span className="rounded-full bg-[#0B3048] text-[#B9F12F] px-3 py-1 text-xs font-bold uppercase">
                   {selected.risk_level ?? 'unscored'} risk ({selected.quality_score ?? '--'}/100)
                 </span>
+              </div>
+
+              <div className="rounded-xl border border-[#0B3048]/15 p-3 space-y-1 text-xs">
+                <h3 className="font-bold uppercase opacity-70">Area Verification</h3>
+                <p>
+                  Status:{' '}
+                  <strong className="capitalize">
+                    {(selected.location_verification_status ?? 'not verified').replace('_', ' ')}
+                  </strong>
+                </p>
+                <p>
+                  GPS:{' '}
+                  {selected.gps_latitude != null && selected.gps_longitude != null
+                    ? `${selected.gps_latitude.toFixed(5)}, ${selected.gps_longitude.toFixed(5)}`
+                    : 'Unavailable'}
+                  {selected.gps_accuracy_meters != null
+                    ? ` · Accuracy ±${Math.round(selected.gps_accuracy_meters)} m`
+                    : ''}
+                </p>
+                {selected.location_verification_details?.reason != null && (
+                  <p className="opacity-75">
+                    {String(selected.location_verification_details.reason)}
+                  </p>
+                )}
+                {['outside_area', 'inaccurate', 'uncertain', 'unavailable'].includes(
+                  selected.location_verification_status ?? '',
+                ) && (
+                  <p className="font-semibold text-amber-700 dark:text-amber-300">
+                    Flagged for manual review; this status does not automatically reject the response.
+                  </p>
+                )}
               </div>
 
               {/* Quality Flags */}

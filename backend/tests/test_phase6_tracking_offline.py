@@ -9,12 +9,14 @@ import pytest
 
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR, get_current_user
 from app.main import app
-from app.schemas.tracking import LocationPingRequest
+from app.schemas.tracking import LocationPingRequest, _validate_boundary_geojson
 from app.services.tracking_service import (
     _point_in_geojson_polygon,
     _scoped_worker_ids,
     classify_location_status,
+    pause_tracking_session,
     record_location_ping,
+    resume_tracking_session,
 )
 
 
@@ -36,7 +38,7 @@ def test_tracking_consent_required_and_role_boundaries() -> None:
         # Starting tracking without consent must fail 400
         res = client.post(
             "/api/v1/tracking/sessions/start",
-            json={"consent_given": False},
+            json={"task_id": str(uuid.uuid4()), "consent_given": False},
         )
         assert res.status_code == 400
     finally:
@@ -186,6 +188,71 @@ def test_polygon_geofence_point_in_polygon() -> None:
     }
     assert _point_in_geojson_polygon(30.90, 75.85, poly) is True
     assert _point_in_geojson_polygon(30.99, 75.85, poly) is False
+
+
+def test_survey_area_boundary_requires_closed_valid_geojson_polygon() -> None:
+    polygon = {
+        "type": "Polygon",
+        "coordinates": [[[75.8, 30.9], [75.9, 30.9], [75.9, 31.0], [75.8, 30.9]]],
+    }
+    assert _validate_boundary_geojson(polygon) == polygon
+    with pytest.raises(ValueError, match="closed"):
+        _validate_boundary_geojson(
+            {"type": "Polygon", "coordinates": [[[75.8, 30.9], [75.9, 30.9], [75.9, 31.0], [75.8, 31.1]]]}
+        )
+    with pytest.raises(ValueError, match="coordinates"):
+        _validate_boundary_geojson(
+            {"type": "Polygon", "coordinates": [[[200, 30.9], [75.9, 30.9], [75.9, 31.0], [200, 30.9]]]}
+        )
+
+
+@pytest.mark.asyncio
+async def test_tracking_session_can_be_paused_and_resumed_with_audit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import tracking_service
+
+    worker_id = uuid.uuid4()
+    session = SimpleNamespace(
+        id=uuid.uuid4(), worker_id=worker_id, task_id=uuid.uuid4(), status="active"
+    )
+    task = SimpleNamespace(
+        id=session.task_id, assigned_to_id=worker_id, status="in_progress"
+    )
+    broadcasts: list[dict] = []
+    audits: list[str] = []
+
+    async def fake_audit(_db, *, action, **_kwargs):
+        audits.append(action)
+
+    async def fake_broadcast(_worker_id, payload):
+        broadcasts.append(payload)
+
+    class FakeSessionDB:
+        async def scalar(self, stmt):
+            return task if "from tasks" in str(stmt).lower() else session
+
+        async def commit(self):
+            return None
+
+    monkeypatch.setattr(tracking_service, "record_audit_log", fake_audit)
+    monkeypatch.setattr(
+        tracking_service.tracking_ws_manager, "broadcast_location", fake_broadcast
+    )
+    db = FakeSessionDB()
+    worker = SimpleNamespace(id=worker_id)
+
+    await pause_tracking_session(
+        db, session_id=session.id, worker=worker, ip_address=None  # type: ignore[arg-type]
+    )
+    assert session.status == "paused"
+    await resume_tracking_session(
+        db, session_id=session.id, worker=worker, ip_address=None  # type: ignore[arg-type]
+    )
+
+    assert session.status == "active"
+    assert audits == ["tracking.session_paused", "tracking.session_resumed"]
+    assert [event["type"] for event in broadcasts] == ["session_paused", "session_resumed"]
 
 
 async def test_supervisor_cannot_query_unrelated_team_on_live_tracking() -> None:
@@ -530,6 +597,15 @@ async def test_tracking_session_start_to_first_ping_broadcast(
 
     worker_id = uuid.uuid4()
     session_id = uuid.uuid4()
+    task_id = uuid.uuid4()
+    task = SimpleNamespace(
+        id=task_id,
+        assigned_to_id=worker_id,
+        status="in_progress",
+        start_at=None,
+        title="Field Survey",
+        location_id=None,
+    )
     worker = SimpleNamespace(
         id=worker_id,
         full_name="Field Worker One",
@@ -549,6 +625,8 @@ async def test_tracking_session_start_to_first_ping_broadcast(
         def add(self, obj):
             if hasattr(obj, "consent_given"):
                 obj.id = session_id
+                obj.worker_id = worker_id
+                obj.task_id = task_id
                 obj.task = None
                 stored_session["row"] = obj
 
@@ -565,13 +643,15 @@ async def test_tracking_session_start_to_first_ping_broadcast(
             return None
 
         async def scalar(self, _stmt):
+            if "from tasks" in str(_stmt).lower():
+                return task
             return stored_session["row"]
 
     db = FakeTrackDB()
     started = await tracking_service.start_tracking_session(
         db,  # type: ignore[arg-type]
         worker=worker,  # type: ignore[arg-type]
-        task_id=None,
+        task_id=task_id,
         consent_given=True,
         ip_address="127.0.0.1",
     )

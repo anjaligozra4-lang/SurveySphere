@@ -403,6 +403,10 @@ async def test_admin_assigns_pending_task_in_place_and_worker_sees_it() -> None:
         async def scalars(self, stmt):
             sql = str(stmt)
             if "FROM tasks" in sql:
+                if "SELECT tasks.assigned_to_id" in sql:
+                    return SimpleNamespace(
+                        all=lambda: [worker_id] if task.assigned_to_id == worker_id else []
+                    )
                 items = [task] if task.assigned_to_id == worker_id else []
                 return SimpleNamespace(all=lambda: items)
             return SimpleNamespace(all=lambda: [])
@@ -418,6 +422,9 @@ async def test_admin_assigns_pending_task_in_place_and_worker_sees_it() -> None:
             return None
 
         async def commit(self):
+            return None
+
+        async def execute(self, _stmt):
             return None
 
     db = FakeAssignDB()
@@ -457,7 +464,7 @@ async def test_admin_assigns_pending_task_in_place_and_worker_sees_it() -> None:
     assert worker_tasks[0].survey_id == survey_id
 
 
-async def test_assign_task_preserves_accepted_status_and_rejects_invalid_assignee() -> None:
+async def test_reassigning_accepted_task_creates_worker_scoped_task_and_rejects_invalid_assignee() -> None:
     admin = SimpleNamespace(
         id=uuid.uuid4(),
         email="admin@surveysphere.local",
@@ -502,22 +509,65 @@ async def test_assign_task_preserves_accepted_status_and_rejects_invalid_assigne
 
     lookup_user: dict[str, object | None] = {"user": worker2}
 
+    task_rows = [task]
+
     class FakeReassignDB:
         async def scalar(self, stmt):
             sql = str(stmt)
             if "FROM tasks" in sql:
-                return task
+                values = stmt.compile().params.values()
+                requested_id = next(
+                    (value for value in values if value in {row.id for row in task_rows}),
+                    None,
+                )
+                return next(
+                    (row for row in task_rows if row.id == requested_id), task_rows[0]
+                )
             if "FROM users" in sql:
                 return lookup_user["user"]
             return None
 
+        async def scalars(self, stmt):
+            sql = str(stmt)
+            if "FROM tasks" in sql:
+                group_id = next(iter(stmt.compile().params.values()), None)
+                if "SELECT tasks.assigned_to_id" in sql:
+                    return SimpleNamespace(
+                        all=lambda: [
+                            row.assigned_to_id
+                            for row in task_rows
+                            if row.assignment_group_id == group_id
+                            and row.status not in {"cancelled", "completed"}
+                        ]
+                    )
+                return SimpleNamespace(
+                    all=lambda: [
+                        row
+                        for row in task_rows
+                        if row.assignment_group_id == group_id
+                        and row.status not in {"cancelled", "completed"}
+                    ]
+                )
+            return SimpleNamespace(all=lambda: [])
+
         def add(self, obj):
-            if isinstance(obj, TaskHistory):
+            if isinstance(obj, Task):
+                if obj.id is None:
+                    obj.id = uuid.uuid4()
+                if obj.created_at is None:
+                    obj.created_at = now
+                if obj.updated_at is None:
+                    obj.updated_at = now
+                task_rows.append(obj)
+            elif isinstance(obj, TaskHistory):
                 obj.id = uuid.uuid4()
                 obj.created_at = now
-                task.history.append(obj)
+                next(row for row in task_rows if row.id == obj.task_id).history.append(obj)
 
         async def flush(self):
+            return None
+
+        async def execute(self, _stmt):
             return None
 
         async def commit(self):
@@ -531,8 +581,9 @@ async def test_assign_task_preserves_accepted_status_and_rejects_invalid_assigne
         actor=admin,  # type: ignore[arg-type]
         ip_address=None,
     )
-    assert res.status == "accepted"
+    assert res.status == "assigned"
     assert res.assigned_to_id == worker2_id
+    assert res.id != task.id
     assert res.priority == "urgent"
     assert res.deadline == deadline
     assert res.survey_id == survey_id
@@ -629,6 +680,9 @@ async def test_supervisor_cannot_assign_tasks_unless_explicitly_permitted() -> N
             return None
 
         async def commit(self):
+            return None
+
+        async def execute(self, _stmt):
             return None
 
     db = FakeSupervisorAuthDB()
@@ -825,7 +879,7 @@ def test_serialize_task_compatible_with_minimal_mock_without_parent_fields() -> 
     assert summary.parent_campaign_title == "Legacy Mock Survey"
 
 
-async def test_assign_task_sends_real_email_with_campaign_details_and_prevents_duplicates(
+async def test_assign_task_queues_email_with_campaign_details_and_prevents_duplicates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.models.audit import AuditLog
@@ -879,6 +933,7 @@ async def test_assign_task_sends_real_email_with_campaign_details_and_prevents_d
         priority="high",
         status="pending",
         deadline=deadline,
+        start_at=None,
         completed_at=None,
         created_at=now,
         updated_at=now,
@@ -918,11 +973,15 @@ async def test_assign_task_sends_real_email_with_campaign_details_and_prevents_d
         async def commit(self):
             return None
 
-    async def fake_send_task_email(**kwargs):
+    async def fake_enqueue_task_email(_db, **kwargs):
         sent_emails.append(kwargs)
-        return True, None
+        return None
 
-    monkeypatch.setattr(task_service, "send_task_assignment_email", fake_send_task_email)
+    monkeypatch.setattr(task_service, "enqueue_email", fake_enqueue_task_email)
+    async def report_pending_statuses(_db, task_ids):
+        return {str(task_ids[0]): ("pending", None)}
+
+    monkeypatch.setattr(task_service, "_load_task_notification_statuses", report_pending_statuses)
     db = FakeTaskEmailDB()
 
     detail = await task_service.assign_task(
@@ -932,17 +991,17 @@ async def test_assign_task_sends_real_email_with_campaign_details_and_prevents_d
         actor=admin,  # type: ignore[arg-type]
         ip_address="127.0.0.1",
     )
-    assert len(sent_emails) == 1
-    assert sent_emails[0]["recipient_email"] == "gurpreet.qa@gmail.com"
-    assert sent_emails[0]["main_campaign_title"] == "Punjab Main Campaign"
-    assert sent_emails[0]["survey_title"] == "Household Questionnaire"
-    assert sent_emails[0]["district"] == "Ludhiana"
-    assert sent_emails[0]["constituency"] == "Ludhiana West"
-    assert sent_emails[0]["priority"] == "high"
-    assert detail.notification_status == "sent"
+    assignment_emails = [row for row in sent_emails if row["event_type"] == "task_assigned"]
+    assert len(assignment_emails) == 1
+    assert assignment_emails[0]["recipient_email"] == "gurpreet.qa@gmail.com"
+    assert "Punjab Main Campaign" in assignment_emails[0]["body"]
+    assert "Household Questionnaire" in assignment_emails[0]["body"]
+    assert "Ludhiana" in assignment_emails[0]["body"]
+    assert "Ludhiana West" in assignment_emails[0]["body"]
+    assert detail.notification_status == "pending"
     assert detail.assigned_to_email == "gurpreet.qa@gmail.com"
 
-    # Re-assigning the same worker does NOT send a duplicate email
+    # Re-assigning the same worker does NOT queue a duplicate assignment email.
     await task_service.assign_task(
         db,  # type: ignore[arg-type]
         task_id=task_id,
@@ -950,21 +1009,16 @@ async def test_assign_task_sends_real_email_with_campaign_details_and_prevents_d
         actor=admin,  # type: ignore[arg-type]
         ip_address="127.0.0.1",
     )
-    assert len(sent_emails) == 1
+    assert len([row for row in sent_emails if row["event_type"] == "task_assigned"]) == 1
 
-    # Email delivery failure sets notification_status='failed' without falsely reporting sent
-    async def failing_task_email(**_kwargs):
-        return False, "SMTP delivery failed (OSError)"
-
-    monkeypatch.setattr(task_service, "send_task_assignment_email", failing_task_email)
-    detail_failed = await task_service.resend_task_assignment_notification(
+    # An explicit retry creates a new outbox delivery, pending SMTP confirmation.
+    await task_service.resend_task_assignment_notification(
         db,  # type: ignore[arg-type]
         task_id=task_id,
         actor=admin,  # type: ignore[arg-type]
         ip_address="127.0.0.1",
     )
-    assert detail_failed.notification_status == "failed"
-    assert detail_failed.notification_error == "SMTP delivery failed (OSError)"
+    assert len([row for row in sent_emails if row["event_type"] == "task_assigned"]) == 2
 
 
 def test_worker_assignment_visibility_and_cross_worker_isolation(
@@ -1157,11 +1211,10 @@ async def test_assign_task_commits_before_sending_email(
         async def commit(self):
             events.append("commit")
 
-    async def fake_send(**_kwargs):
-        events.append("send_email")
-        return True, None
+    async def fake_enqueue(_db, **_kwargs):
+        events.append("enqueue_email")
 
-    monkeypatch.setattr(task_service, "send_task_assignment_email", fake_send)
+    monkeypatch.setattr(task_service, "enqueue_email", fake_enqueue)
 
     await task_service.assign_task(
         OrderDB(),  # type: ignore[arg-type]
@@ -1170,7 +1223,7 @@ async def test_assign_task_commits_before_sending_email(
         actor=admin,  # type: ignore[arg-type]
         ip_address="127.0.0.1",
     )
-    assert events.index("commit") < events.index("send_email")
+    assert events.index("enqueue_email") < events.index("commit")
 
 
 @pytest.mark.asyncio

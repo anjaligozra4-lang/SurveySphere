@@ -18,7 +18,7 @@ class ResponseDraftRequest(BaseModel):
     started_at: datetime | None = None
     gps_latitude: float | None = Field(default=None, ge=-90, le=90)
     gps_longitude: float | None = Field(default=None, ge=-180, le=180)
-    gps_accuracy_meters: float | None = None
+    gps_accuracy_meters: float | None = Field(default=None, ge=0, le=10000)
     is_offline_sync: bool = False
     answers: list[AnswerInput] = Field(default_factory=list)
 
@@ -29,7 +29,7 @@ class ResponseSubmitPayload(BaseModel):
     duration_seconds: int | None = Field(default=None, ge=0)
     gps_latitude: float | None = Field(default=None, ge=-90, le=90)
     gps_longitude: float | None = Field(default=None, ge=-180, le=180)
-    gps_accuracy_meters: float | None = None
+    gps_accuracy_meters: float | None = Field(default=None, ge=0, le=10000)
     is_offline_sync: bool = False
     answers: list[AnswerInput] = Field(default_factory=list)
 
@@ -92,6 +92,8 @@ class SurveyResponseOut(BaseModel):
     gps_latitude: float | None
     gps_longitude: float | None
     gps_accuracy_meters: float | None
+    location_verification_status: str | None = None
+    location_verification_details: dict[str, Any] | None = None
     is_offline_sync: bool
     quality_score: float | None
     risk_level: str | None
@@ -112,7 +114,7 @@ class OfflineSyncItem(BaseModel):
     duration_seconds: int | None = Field(default=None, ge=0)
     gps_latitude: float | None = Field(default=None, ge=-90, le=90)
     gps_longitude: float | None = Field(default=None, ge=-180, le=180)
-    gps_accuracy_meters: float | None = None
+    gps_accuracy_meters: float | None = Field(default=None, ge=0, le=10000)
     answers: list[AnswerInput] = Field(default_factory=list)
 
 

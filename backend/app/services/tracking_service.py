@@ -260,27 +260,60 @@ class TrackingConnectionManager:
 tracking_ws_manager = TrackingConnectionManager()
 
 
-def _point_in_geojson_polygon(lat: float, lng: float, boundary_geojson: dict) -> bool:
-    """Ray-casting point-in-polygon check for GeoJSON Polygon or Feature(Polygon)."""
+def _point_in_geojson_polygon(lat: float, lng: float, boundary_geojson: dict) -> bool | None:
     geom = boundary_geojson.get("geometry", boundary_geojson) if isinstance(boundary_geojson, dict) else None
-    if not isinstance(geom, dict) or geom.get("type") != "Polygon":
-        return True
-    coords = geom.get("coordinates") or []
-    if not coords or not isinstance(coords[0], list) or len(coords[0]) < 3:
-        return True
-    ring = coords[0]
-    inside = False
-    j = len(ring) - 1
-    for i in range(len(ring)):
-        xi, yi = ring[i][0], ring[i][1]  # GeoJSON is [lng, lat]
-        xj, yj = ring[j][0], ring[j][1]
-        intersect = ((yi > lat) != (yj > lat)) and (
-            lng < (xj - xi) * (lat - yi) / ((yj - yi) or 1e-12) + xi
-        )
-        if intersect:
-            inside = not inside
-        j = i
-    return inside
+    if not isinstance(geom, dict):
+        return None
+    geometry_type = geom.get("type")
+    coordinates = geom.get("coordinates")
+    if geometry_type == "Polygon":
+        polygons = [coordinates]
+    elif geometry_type == "MultiPolygon":
+        polygons = coordinates
+    else:
+        return None
+    if not isinstance(polygons, list) or not polygons:
+        return None
+
+    def ring_contains(ring: object) -> bool | None:
+        if not isinstance(ring, list) or len(ring) < 4:
+            return None
+        inside = False
+        previous = ring[-1]
+        for current in ring:
+            if (
+                not isinstance(current, (list, tuple))
+                or not isinstance(previous, (list, tuple))
+                or len(current) < 2
+                or len(previous) < 2
+            ):
+                return None
+            x1, y1 = current[0], current[1]
+            x2, y2 = previous[0], previous[1]
+            if not all(isinstance(value, (int, float)) for value in (x1, y1, x2, y2)):
+                return None
+            cross = (lng - x1) * (y2 - y1) - (lat - y1) * (x2 - x1)
+            if abs(cross) < 1e-10 and min(x1, x2) <= lng <= max(x1, x2) and min(y1, y2) <= lat <= max(y1, y2):
+                return True
+            if ((y1 > lat) != (y2 > lat)) and lng < (x2 - x1) * (lat - y1) / ((y2 - y1) or 1e-12) + x1:
+                inside = not inside
+            previous = current
+        return inside
+
+    valid_polygon = False
+    for polygon in polygons:
+        if not isinstance(polygon, list) or not polygon:
+            continue
+        outer_result = ring_contains(polygon[0])
+        if outer_result is None:
+            continue
+        valid_polygon = True
+        if not outer_result:
+            continue
+        in_hole = any(ring_contains(hole) is True for hole in polygon[1:])
+        if not in_hole:
+            return True
+    return False if valid_polygon else None
 
 
 def classify_location_status(
@@ -297,16 +330,20 @@ def classify_location_status(
         return "unavailable"
     ref_now = now or datetime.now(timezone.utc)
     if session_status == "active":
-        if ref_now - last_updated_at <= timedelta(minutes=5):
+        if ref_now - last_updated_at <= timedelta(seconds=90):
             return "live"
         return "stale"
     return "last_known"
 
 
 async def stop_active_sessions_for_task(
-    db: AsyncSession, *, task_id: uuid.UUID, actor_id: uuid.UUID | None = None
+    db: AsyncSession,
+    *,
+    task_id: uuid.UUID,
+    actor_id: uuid.UUID | None = None,
+    task_status: str | None = None,
 ) -> int:
-    """Automatically end active tracking sessions when a task completes or is cancelled."""
+    """Automatically end active tracking sessions when assigned work is paused or ends."""
     active_sessions = list(
         (
             await db.scalars(
@@ -330,7 +367,11 @@ async def stop_active_sessions_for_task(
                 "session_id": str(sess.id),
                 "worker_id": str(sess.worker_id),
                 "task_id": str(task_id),
-                "location_status": "task_completed",
+                "location_status": (
+                    "task_completed"
+                    if task_status in {"completed", "cancelled"}
+                    else "last_known"
+                ),
                 "recorded_at": now.isoformat(),
             },
         )
@@ -338,7 +379,7 @@ async def stop_active_sessions_for_task(
         await record_audit_log(
             db,
             actor_id=actor_id,
-            action="tracking.auto_stopped_task_terminal",
+            action="tracking.auto_stopped_task",
             resource_type="task",
             resource_id=str(task_id),
             metadata={"stopped_count": len(active_sessions)},
@@ -350,7 +391,7 @@ async def start_tracking_session(
     db: AsyncSession,
     *,
     worker: User,
-    task_id: uuid.UUID | None,
+    task_id: uuid.UUID,
     consent_given: bool,
     ip_address: str | None,
 ) -> TrackingSessionOut:
@@ -360,21 +401,29 @@ async def start_tracking_session(
             detail="Explicit worker consent is required to start work location tracking",
         )
 
-    linked_task: Task | None = None
-    if task_id is not None:
-        linked_task = await db.scalar(select(Task).where(Task.id == task_id))
-        if linked_task is None or linked_task.assigned_to_id != worker.id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Task is not assigned to your account",
-            )
-        if linked_task.status in {"completed", "cancelled"}:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cannot start tracking on a completed or cancelled task",
-            )
+    linked_task = await db.scalar(select(Task).where(Task.id == task_id))
+    if linked_task is None or linked_task.assigned_to_id != worker.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Task is not assigned to your account",
+        )
+    if linked_task.status in {"completed", "cancelled", "paused"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot start tracking on a paused, cancelled, or completed task",
+        )
 
     now = datetime.now(timezone.utc)
+    if linked_task.start_at and linked_task.start_at > now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tracking cannot start before the assigned task start time",
+        )
+    if linked_task.status != "in_progress":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Start the assigned task before enabling location tracking",
+        )
     await db.execute(
         update(TrackingSession)
         .where(TrackingSession.worker_id == worker.id, TrackingSession.status == "active")
@@ -387,6 +436,7 @@ async def start_tracking_session(
         consent_given=True,
         consent_timestamp=now,
         status="active",
+        location_status="unavailable",
         started_at=now,
     )
     db.add(session)
@@ -430,6 +480,128 @@ async def start_tracking_session(
     )
 
 
+async def update_location_permission_status(
+    db: AsyncSession,
+    *,
+    session_id: uuid.UUID,
+    worker: User,
+    location_status: str,
+    ip_address: str | None,
+) -> None:
+    session = await db.scalar(
+        select(TrackingSession).where(
+            TrackingSession.id == session_id,
+            TrackingSession.worker_id == worker.id,
+            TrackingSession.status == "active",
+        )
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active tracking session not found",
+        )
+    session.location_status = location_status
+    await record_audit_log(
+        db,
+        actor_id=worker.id,
+        action=f"tracking.{location_status}",
+        resource_type="tracking_session",
+        resource_id=str(session.id),
+        ip_address=ip_address,
+    )
+    await db.commit()
+    await tracking_ws_manager.broadcast_location(
+        worker.id,
+        {
+            "type": "location_status_update",
+            "session_id": str(session.id),
+            "worker_id": str(worker.id),
+            "location_status": location_status,
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+async def pause_tracking_session(
+    db: AsyncSession, *, session_id: uuid.UUID, worker: User, ip_address: str | None
+) -> None:
+    session = await db.scalar(
+        select(TrackingSession).where(
+            TrackingSession.id == session_id,
+            TrackingSession.worker_id == worker.id,
+            TrackingSession.status == "active",
+        )
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active tracking session not found",
+        )
+    session.status = "paused"
+    await record_audit_log(
+        db,
+        actor_id=worker.id,
+        action="tracking.session_paused",
+        resource_type="tracking_session",
+        resource_id=str(session.id),
+        ip_address=ip_address,
+    )
+    await db.commit()
+    await tracking_ws_manager.broadcast_location(
+        worker.id,
+        {
+            "type": "session_paused",
+            "session_id": str(session.id),
+            "worker_id": str(worker.id),
+            "task_id": str(session.task_id),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+async def resume_tracking_session(
+    db: AsyncSession, *, session_id: uuid.UUID, worker: User, ip_address: str | None
+) -> None:
+    session = await db.scalar(
+        select(TrackingSession).where(
+            TrackingSession.id == session_id,
+            TrackingSession.worker_id == worker.id,
+            TrackingSession.status == "paused",
+        )
+    )
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Paused tracking session not found",
+        )
+    task = await db.scalar(select(Task).where(Task.id == session.task_id))
+    if task is None or task.assigned_to_id != worker.id or task.status != "in_progress":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The linked task is no longer active; tracking cannot resume",
+        )
+    session.status = "active"
+    await record_audit_log(
+        db,
+        actor_id=worker.id,
+        action="tracking.session_resumed",
+        resource_type="tracking_session",
+        resource_id=str(session.id),
+        ip_address=ip_address,
+    )
+    await db.commit()
+    await tracking_ws_manager.broadcast_location(
+        worker.id,
+        {
+            "type": "session_resumed",
+            "session_id": str(session.id),
+            "worker_id": str(worker.id),
+            "task_id": str(session.task_id),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
 async def stop_tracking_session(
     db: AsyncSession, *, session_id: uuid.UUID, worker: User, ip_address: str | None
 ) -> TrackingSessionOut:
@@ -441,7 +613,7 @@ async def stop_tracking_session(
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tracking session not found")
 
-    if session.status == "active":
+    if session.status in {"active", "paused"}:
         session.status = "stopped"
         session.ended_at = datetime.now(timezone.utc)
         await record_audit_log(
@@ -504,10 +676,25 @@ async def record_location_ping(
         )
 
     now = datetime.now(timezone.utc)
+    recorded_at = payload.recorded_at or now
+    if recorded_at.tzinfo is None:
+        recorded_at = recorded_at.replace(tzinfo=timezone.utc)
+    recorded_at = recorded_at.astimezone(timezone.utc)
+    if recorded_at > now + timedelta(minutes=2) or now - recorded_at > timedelta(minutes=10):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Location sample timestamp is outside the accepted tracking window",
+        )
     linked_task: Task | None = None
     if session.task_id:
         linked_task = await db.scalar(select(Task).where(Task.id == session.task_id))
-        if linked_task and linked_task.status in {"completed", "cancelled"}:
+        if linked_task and linked_task.status in {
+            "paused",
+            "submitted",
+            "under_review",
+            "completed",
+            "cancelled",
+        }:
             session.status = "stopped"
             session.ended_at = now
             await db.commit()
@@ -524,7 +711,7 @@ async def record_location_ping(
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Linked task is completed or cancelled; tracking session terminated",
+                detail="Linked task is no longer active; tracking session terminated",
             )
 
     update_row = LocationUpdate(
@@ -534,9 +721,11 @@ async def record_location_ping(
         accuracy_meters=payload.accuracy_meters,
         speed_mps=payload.speed_mps,
         heading_deg=payload.heading_deg,
-        recorded_at=now,
+        received_at=now,
+        recorded_at=recorded_at,
     )
     db.add(update_row)
+    session.location_status = "live"
 
     outside_geofence = False
     if linked_task and linked_task.location_id:
@@ -560,9 +749,10 @@ async def record_location_ping(
             # Only evaluate strict boundary violations when GPS fix meets accuracy threshold
             if payload.accuracy_meters <= accuracy_limit:
                 if loc.boundary_geojson:
-                    inside_zone = _point_in_geojson_polygon(
+                    polygon_result = _point_in_geojson_polygon(
                         payload.latitude, payload.longitude, loc.boundary_geojson
                     )
+                    inside_zone = polygon_result is not False
                 else:
                     inside_zone = (dist_m - payload.accuracy_meters) <= loc.radius_meters
 
@@ -574,7 +764,7 @@ async def record_location_ping(
                             location_id=loc.id,
                             event_type="outside_area",
                             distance_meters=round(dist_m, 1),
-                            recorded_at=now,
+                            recorded_at=recorded_at,
                         )
                     )
                 elif prev_geo and prev_geo.event_type == "outside_area":
@@ -584,7 +774,7 @@ async def record_location_ping(
                             location_id=loc.id,
                             event_type="entered",
                             distance_meters=round(dist_m, 1),
-                            recorded_at=now,
+                            recorded_at=recorded_at,
                         )
                     )
 
@@ -601,9 +791,15 @@ async def record_location_ping(
         "accuracy_meters": payload.accuracy_meters,
         "speed_mps": payload.speed_mps,
         "heading_deg": payload.heading_deg,
-        "location_status": "live",
+        "location_status": classify_location_status(
+            session_status=session.status,
+            last_updated_at=recorded_at,
+            has_coords=True,
+            now=now,
+            task_status=linked_task.status if linked_task else None,
+        ),
         "outside_geofence": outside_geofence,
-        "recorded_at": now.isoformat(),
+        "recorded_at": recorded_at.isoformat(),
     }
     await tracking_ws_manager.broadcast_location(worker.id, broadcast_msg)
     return broadcast_msg
@@ -750,7 +946,7 @@ async def get_live_sessions(
                 await db.scalar(
                     select(func.count(Task.id)).where(
                         Task.assigned_to_id == s.worker_id,
-                        Task.status.in_(["assigned", "accepted", "in_progress"]),
+                        Task.status.in_(["assigned", "accepted", "in_progress", "paused"]),
                     )
                 )
             )
@@ -759,12 +955,16 @@ async def get_live_sessions(
 
         has_coords = latest_upd is not None
         task_status = s.task.status if s.task else None
-        loc_status = classify_location_status(
-            session_status=s.status,
-            last_updated_at=latest_upd.recorded_at if latest_upd else None,
-            has_coords=has_coords,
-            now=now,
-            task_status=task_status,
+        loc_status = (
+            classify_location_status(
+                session_status=s.status,
+                last_updated_at=latest_upd.recorded_at,
+                has_coords=has_coords,
+                now=now,
+                task_status=task_status,
+            )
+            if latest_upd
+            else s.location_status
         )
 
         parent_campaign_obj = None

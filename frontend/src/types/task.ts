@@ -1,3 +1,5 @@
+import type { GeoJsonObject } from 'geojson';
+
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
 
 export type TaskStatus =
@@ -5,6 +7,7 @@ export type TaskStatus =
   | 'assigned'
   | 'accepted'
   | 'in_progress'
+  | 'paused'
   | 'submitted'
   | 'under_review'
   | 'completed'
@@ -18,6 +21,8 @@ export interface TaskSummary {
   parent_campaign_id: string | null;
   parent_campaign_title: string | null;
   survey_version_id: string;
+  assignment_group_id?: string | null;
+  assignment_group_worker_ids?: string[];
   team_id: string | null;
   team_name: string | null;
   assigned_to_id: string | null;
@@ -25,8 +30,10 @@ export interface TaskSummary {
   assigned_to_email?: string | null;
   location_id: string | null;
   location_name: string | null;
+  location_state?: string | null;
   location_district?: string | null;
   location_constituency?: string | null;
+  location_boundary_geojson?: GeoJsonObject | null;
   location_latitude: number | null;
   location_longitude: number | null;
   location_radius_meters: number | null;
@@ -34,6 +41,8 @@ export interface TaskSummary {
   instructions: string | null;
   priority: TaskPriority;
   status: TaskStatus;
+  start_at?: string | null;
+  assigned_at?: string | null;
   deadline: string | null;
   is_overdue: boolean;
   notification_status?: 'pending' | 'sent' | 'failed';
@@ -66,6 +75,9 @@ export interface SurveyResponseItem {
   duration_seconds: number | null;
   gps_latitude: number | null;
   gps_longitude: number | null;
+  gps_accuracy_meters?: number | null;
+  location_verification_status?: string | null;
+  location_verification_details?: Record<string, unknown> | null;
   is_offline_sync: boolean;
   quality_score: number | null;
   risk_level: string | null;

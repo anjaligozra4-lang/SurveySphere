@@ -35,7 +35,13 @@ import { useTheme } from '@/context/ThemeContext';
 import type { SurveySummary } from '@/types/survey';
 import type { UserSummary } from '@/types/auth';
 
-type LocationStatus = 'live' | 'stale' | 'last_known' | 'unavailable' | 'task_completed';
+type LocationStatus =
+  | 'live'
+  | 'stale'
+  | 'last_known'
+  | 'unavailable'
+  | 'permission_denied'
+  | 'task_completed';
 type BaseLayerKey = 'osm' | 'carto_light' | 'carto_dark';
 
 interface LiveWorkerSession {
@@ -148,9 +154,10 @@ interface AnimEntry {
 
 const LOCATION_STATUS_LABELS: Record<LocationStatus, string> = {
   live: 'Live GPS',
-  stale: 'Location Stale (>5m)',
+  stale: 'Location Stale (>90s)',
   last_known: 'Last Known',
   unavailable: 'Location Unavailable',
+  permission_denied: 'GPS Permission Denied',
   task_completed: 'Task Completed',
 };
 
@@ -187,6 +194,7 @@ export default function LiveTrackingPage() {
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const heatmapLayerRef = useRef<L.LayerGroup | null>(null);
   const markersLayerRef = useRef<L.LayerGroup | null>(null);
+  const drawingLayerRef = useRef<L.LayerGroup | null>(null);
   const workerMarkersRef = useRef<Map<string, L.CircleMarker>>(new Map());
   const animStateRef = useRef<Map<string, AnimEntry>>(new Map());
   const rafRef = useRef<number | null>(null);
@@ -199,6 +207,9 @@ export default function LiveTrackingPage() {
   const [areaFilter, setAreaFilter] = useState('');
   const [campaignFilter, setCampaignFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('');
+  const [taskFilter, setTaskFilter] = useState('');
+  const [sessionDateFrom, setSessionDateFrom] = useState('');
+  const [sessionDateTo, setSessionDateTo] = useState('');
   const [selectedSession, setSelectedSession] = useState<LiveWorkerSession | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [wsAttempt, setWsAttempt] = useState(0);
@@ -213,6 +224,8 @@ export default function LiveTrackingPage() {
 
   // Area & Zone creation form state
   const [showAreaForm, setShowAreaForm] = useState(false);
+  const [isDrawingBoundary, setIsDrawingBoundary] = useState(false);
+  const [boundaryPoints, setBoundaryPoints] = useState<Array<[number, number]>>([]);
   const [areaSurveyId, setAreaSurveyId] = useState('');
   const [areaTitle, setAreaTitle] = useState('');
   const [areaState, setAreaState] = useState('Punjab');
@@ -293,10 +306,27 @@ export default function LiveTrackingPage() {
   });
 
   const filteredSessions = useMemo(() => {
-    const consented = sessions.filter((s) => s.consent_given);
-    if (!statusFilter) return consented;
-    return consented.filter((s) => s.location_status === statusFilter);
-  }, [sessions, statusFilter]);
+    const from = sessionDateFrom ? Date.parse(`${sessionDateFrom}T00:00:00`) : null;
+    const to = sessionDateTo ? Date.parse(`${sessionDateTo}T23:59:59.999`) : null;
+    return sessions.filter((session) => {
+      if (!session.consent_given) return false;
+      if (statusFilter && session.location_status !== statusFilter) return false;
+      if (taskFilter && session.task_id !== taskFilter) return false;
+      const started = Date.parse(session.started_at);
+      if (from !== null && started < from) return false;
+      if (to !== null && started > to) return false;
+      return true;
+    });
+  }, [sessions, statusFilter, taskFilter, sessionDateFrom, sessionDateTo]);
+
+  const sessionTaskOptions = Array.from(
+    new Map(
+      sessions
+        .filter((session) => session.task_id && session.task_title)
+        .map((session) => [session.task_id as string, session.task_title as string]),
+    ),
+    ([id, title]) => ({ id, title }),
+  );
 
   useEffect(() => {
     if (!selectedSession) return;
@@ -422,6 +452,7 @@ export default function LiveTrackingPage() {
     heatmapLayerRef.current = L.layerGroup().addTo(map);
     routeLayerRef.current = L.layerGroup().addTo(map);
     markersLayerRef.current = L.layerGroup().addTo(map);
+    drawingLayerRef.current = L.layerGroup().addTo(map);
 
     map.on('zoomend', () => setMapZoom(map.getZoom()));
     mapRef.current = map;
@@ -444,8 +475,40 @@ export default function LiveTrackingPage() {
       heatmapLayerRef.current = null;
       routeLayerRef.current = null;
       markersLayerRef.current = null;
+      drawingLayerRef.current = null;
     };
   }, [tab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || tab !== 'map' || !isDrawingBoundary) return;
+    map.getContainer().style.cursor = 'crosshair';
+    const addBoundaryPoint = (event: L.LeafletMouseEvent) => {
+      setBoundaryPoints((points) => [...points, [event.latlng.lat, event.latlng.lng]]);
+    };
+    map.on('click', addBoundaryPoint);
+    return () => {
+      map.off('click', addBoundaryPoint);
+      map.getContainer().style.cursor = '';
+    };
+  }, [isDrawingBoundary, tab]);
+
+  useEffect(() => {
+    const layer = drawingLayerRef.current;
+    if (!layer || tab !== 'map') return;
+    layer.clearLayers();
+    if (boundaryPoints.length === 0) return;
+    boundaryPoints.forEach(([lat, lng], index) => {
+      L.circleMarker([lat, lng], { radius: 5, color: '#0B3048', fillColor: '#B9F12F', fillOpacity: 1 })
+        .bindTooltip(`Boundary point ${index + 1}`)
+        .addTo(layer);
+    });
+    if (boundaryPoints.length >= 2) {
+      const positions = boundaryPoints.map(([lat, lng]) => [lat, lng] as [number, number]);
+      if (boundaryPoints.length >= 3) positions.push(positions[0]);
+      L.polyline(positions, { color: '#F59E0B', weight: 3, dashArray: '5 4' }).addTo(layer);
+    }
+  }, [boundaryPoints, tab]);
 
   // Swap tile layer cleanly when base layer or theme changes
   useEffect(() => {
@@ -750,6 +813,36 @@ export default function LiveTrackingPage() {
     setAreaBoundaryJson(JSON.stringify(geo, null, 2));
   };
 
+  const finishBoundaryDrawing = () => {
+    if (boundaryPoints.length < 3) {
+      setAreaErr('Select at least three boundary points on the map.');
+      return;
+    }
+    const ring = boundaryPoints.map(([lat, lng]) => [lng, lat]);
+    const first = ring[0];
+    const last = ring[ring.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) ring.push(first);
+    setAreaBoundaryJson(
+      JSON.stringify({ type: 'Polygon', coordinates: [ring] }, null, 2),
+    );
+    setAreaLat(
+      (
+        boundaryPoints.reduce((sum, point) => sum + point[0], 0) /
+        boundaryPoints.length
+      ).toFixed(6),
+    );
+    setAreaLng(
+      (
+        boundaryPoints.reduce((sum, point) => sum + point[1], 0) /
+        boundaryPoints.length
+      ).toFixed(6),
+    );
+    setBoundaryPoints([]);
+    setIsDrawingBoundary(false);
+    setAreaErr(null);
+    setTab('areas');
+  };
+
   const createAreaMut = useMutation({
     mutationFn: () => {
       let parsedBoundary: Record<string, unknown> | null = null;
@@ -998,8 +1091,44 @@ export default function LiveTrackingPage() {
               <option value="stale">Location Stale</option>
               <option value="last_known">Last Known</option>
               <option value="task_completed">Task Completed</option>
+              <option value="permission_denied">GPS Permission Denied</option>
               <option value="unavailable">Unavailable</option>
             </select>
+
+            <select
+              aria-label="Filter by task"
+              value={taskFilter}
+              onChange={(e) => setTaskFilter(e.target.value)}
+              className="rounded-xl border border-[var(--ss-border)] bg-[var(--ss-bg-page)] px-3 py-1.5 text-xs"
+            >
+              <option value="">All Tasks</option>
+              {sessionTaskOptions.map((task) => (
+                <option key={task.id} value={task.id}>
+                  {task.title}
+                </option>
+              ))}
+            </select>
+
+            <label className="flex items-center gap-1 text-[10px] text-[var(--ss-text-muted)]">
+              From
+              <input
+                type="date"
+                aria-label="Filter sessions from date"
+                value={sessionDateFrom}
+                onChange={(e) => setSessionDateFrom(e.target.value)}
+                className="rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-page)] px-2 py-1 text-xs text-[var(--ss-text-primary)]"
+              />
+            </label>
+            <label className="flex items-center gap-1 text-[10px] text-[var(--ss-text-muted)]">
+              To
+              <input
+                type="date"
+                aria-label="Filter sessions to date"
+                value={sessionDateTo}
+                onChange={(e) => setSessionDateTo(e.target.value)}
+                className="rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-page)] px-2 py-1 text-xs text-[var(--ss-text-primary)]"
+              />
+            </label>
 
             <select
               aria-label="Base map layer"
@@ -1125,6 +1254,41 @@ export default function LiveTrackingPage() {
               }
             >
               <div ref={mapContainerRef} className="w-full h-full" />
+              {isDrawingBoundary && (
+                <div className="absolute top-3 left-1/2 z-[500] -translate-x-1/2 rounded-xl bg-[var(--ss-bg-nav)] text-[var(--ss-text-on-nav)] p-3 shadow-lg space-y-2">
+                  <p className="text-xs font-semibold">
+                    Click the map to add boundary points ({boundaryPoints.length}; at least 3).
+                  </p>
+                  <div className="flex items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      disabled={boundaryPoints.length === 0}
+                      onClick={() => setBoundaryPoints((points) => points.slice(0, -1))}
+                      className="rounded-lg border border-white/25 px-2.5 py-1 text-xs disabled:opacity-50"
+                    >
+                      Undo point
+                    </button>
+                    <button
+                      type="button"
+                      disabled={boundaryPoints.length < 3}
+                      onClick={finishBoundaryDrawing}
+                      className="rounded-lg bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-2.5 py-1 text-xs font-bold disabled:opacity-50"
+                    >
+                      Finish boundary
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsDrawingBoundary(false);
+                        setBoundaryPoints([]);
+                      }}
+                      className="rounded-lg border border-white/25 px-2.5 py-1 text-xs"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
               {/* Legend Pill */}
               <div className="pointer-events-none absolute bottom-3 left-3 z-[400] flex flex-wrap items-center gap-2 rounded-xl bg-[var(--ss-bg-nav)]/90 px-3 py-1.5 text-[11px] text-[var(--ss-text-on-nav)] backdrop-blur-md">
                 <span className="inline-flex items-center gap-1">
@@ -1606,13 +1770,27 @@ export default function LiveTrackingPage() {
                   <label className="font-semibold uppercase text-[var(--ss-text-muted)]">
                     Optional GeoJSON Polygon Boundary (Overrides Circular Geofence)
                   </label>
-                  <button
-                    type="button"
-                    onClick={populateRectanglePolygon}
-                    className="rounded-lg border border-[var(--ss-border)] px-2.5 py-1 font-semibold hover:border-[var(--ss-accent)]"
-                  >
-                    Generate Box Around Center
-                  </button>
+                  <div className="flex flex-wrap gap-2 justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAreaErr(null);
+                        setBoundaryPoints([]);
+                        setIsDrawingBoundary(true);
+                        setTab('map');
+                      }}
+                      className="rounded-lg bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-2.5 py-1 font-semibold"
+                    >
+                      Draw on Map
+                    </button>
+                    <button
+                      type="button"
+                      onClick={populateRectanglePolygon}
+                      className="rounded-lg border border-[var(--ss-border)] px-2.5 py-1 font-semibold hover:border-[var(--ss-accent)]"
+                    >
+                      Generate Box Around Center
+                    </button>
+                  </div>
                 </div>
                 <textarea
                   rows={3}

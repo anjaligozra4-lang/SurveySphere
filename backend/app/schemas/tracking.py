@@ -2,22 +2,27 @@ from datetime import datetime
 from typing import Any, Literal
 import uuid
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 LocationStatusLiteral = Literal[
-    "live", "stale", "last_known", "unavailable", "task_completed"
+    "live", "stale", "last_known", "unavailable", "permission_denied", "task_completed"
 ]
 
 
 class TrackingStartRequest(BaseModel):
-    task_id: uuid.UUID | None = None
+    task_id: uuid.UUID
     consent_given: bool
+
+
+class TrackingLocationStatusRequest(BaseModel):
+    location_status: Literal["permission_denied", "unavailable"]
 
 
 class LocationPingRequest(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
     accuracy_meters: float = Field(default=0.0, ge=0)
+    recorded_at: datetime | None = None
     speed_mps: float | None = Field(default=None, ge=0)
     heading_deg: float | None = Field(default=None, ge=0, le=360)
 
@@ -88,6 +93,42 @@ class StateGeographyCatalog(BaseModel):
     districts: list[DistrictGeoInfo]
 
 
+def _validate_boundary_geojson(value: dict[str, Any] | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    geometry = value.get("geometry", value)
+    if not isinstance(geometry, dict):
+        raise ValueError("Boundary must be a GeoJSON Polygon or MultiPolygon")
+    geometry_type = geometry.get("type")
+    coordinates = geometry.get("coordinates")
+    if geometry_type == "Polygon":
+        polygons = [coordinates]
+    elif geometry_type == "MultiPolygon":
+        polygons = coordinates
+    else:
+        raise ValueError("Boundary must be a GeoJSON Polygon or MultiPolygon")
+    if not isinstance(polygons, list) or not polygons:
+        raise ValueError("Boundary must contain at least one polygon ring")
+
+    for polygon in polygons:
+        if not isinstance(polygon, list) or not polygon:
+            raise ValueError("Each polygon must contain an outer ring")
+        for ring in polygon:
+            if not isinstance(ring, list) or len(ring) < 4 or ring[0] != ring[-1]:
+                raise ValueError("Polygon rings must be closed and contain at least four points")
+            for point in ring:
+                if (
+                    not isinstance(point, (list, tuple))
+                    or len(point) < 2
+                    or not isinstance(point[0], (int, float))
+                    or not isinstance(point[1], (int, float))
+                    or not -180 <= point[0] <= 180
+                    or not -90 <= point[1] <= 90
+                ):
+                    raise ValueError("Boundary coordinates must be valid [longitude, latitude] pairs")
+    return value
+
+
 class SurveyAreaCreateRequest(BaseModel):
     survey_id: uuid.UUID
     name: str = Field(min_length=2, max_length=200)
@@ -105,6 +146,11 @@ class SurveyAreaCreateRequest(BaseModel):
     accuracy_threshold_meters: int = Field(default=100, ge=10, le=2000)
     assigned_team_id: uuid.UUID | None = None
     assigned_worker_id: uuid.UUID | None = None
+
+    @field_validator("boundary_geojson")
+    @classmethod
+    def valid_boundary(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_boundary_geojson(value)
 
 
 class SurveyAreaUpdateRequest(BaseModel):
@@ -124,6 +170,11 @@ class SurveyAreaUpdateRequest(BaseModel):
     assigned_team_id: uuid.UUID | None = None
     assigned_worker_id: uuid.UUID | None = None
     is_active: bool | None = None
+
+    @field_validator("boundary_geojson")
+    @classmethod
+    def valid_boundary(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_boundary_geojson(value)
 
 
 class SurveyAreaOut(BaseModel):

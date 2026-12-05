@@ -27,6 +27,7 @@ from app.schemas.tracking import (
     SurveyAreaCreateRequest,
     SurveyAreaOut,
     SurveyAreaUpdateRequest,
+    TrackingLocationStatusRequest,
     TrackingSessionOut,
     TrackingStartRequest,
 )
@@ -124,6 +125,47 @@ async def ping_location(
 ) -> dict:
     return await tracking_service.record_location_ping(
         db, session_id=session_id, payload=payload, worker=worker
+    )
+
+
+@router.post("/sessions/{session_id}/location-status", status_code=204)
+async def update_location_status(
+    session_id: uuid.UUID,
+    payload: TrackingLocationStatusRequest,
+    request: Request,
+    worker: User = Depends(require_field_worker),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await tracking_service.update_location_permission_status(
+        db,
+        session_id=session_id,
+        worker=worker,
+        location_status=payload.location_status,
+        ip_address=_client_ip(request),
+    )
+
+
+@router.post("/sessions/{session_id}/pause", status_code=204)
+async def pause_session(
+    session_id: uuid.UUID,
+    request: Request,
+    worker: User = Depends(require_field_worker),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await tracking_service.pause_tracking_session(
+        db, session_id=session_id, worker=worker, ip_address=_client_ip(request)
+    )
+
+
+@router.post("/sessions/{session_id}/resume", status_code=204)
+async def resume_session(
+    session_id: uuid.UUID,
+    request: Request,
+    worker: User = Depends(require_field_worker),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    await tracking_service.resume_tracking_session(
+        db, session_id=session_id, worker=worker, ip_address=_client_ip(request)
     )
 
 

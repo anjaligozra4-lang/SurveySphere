@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -11,6 +11,9 @@ from app.models.base import TimestampMixin, UUIDPrimaryKeyMixin, utcnow
 
 class Task(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "tasks"
+    __table_args__ = (
+        UniqueConstraint("assignment_group_id", "assigned_to_id", name="uq_task_group_worker"),
+    )
 
     survey_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("surveys.id", ondelete="RESTRICT"), nullable=False, index=True
@@ -33,6 +36,9 @@ class Task(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     assigned_by_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
+    assignment_group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True, index=True
+    )
     location_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("survey_locations.id", ondelete="SET NULL"),
@@ -47,6 +53,8 @@ class Task(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         String(30), default="pending", nullable=False, index=True
     )  # pending|assigned|accepted|in_progress|submitted|under_review|completed|rejected|cancelled
     deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    assigned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     survey: Mapped["Survey"] = relationship("Survey", foreign_keys=[survey_id], lazy="selectin")

@@ -33,8 +33,11 @@ interface SurveyAreaOption {
   survey_id: string;
   name: string;
   area_name: string | null;
+  state?: string;
   district: string | null;
   constituency: string | null;
+  village?: string | null;
+  ward?: string | null;
 }
 
 export default function TasksManagementPage() {
@@ -47,17 +50,19 @@ export default function TasksManagementPage() {
   const [parentCampaignId, setParentCampaignId] = useState('');
   const [surveyId, setSurveyId] = useState('');
   const [teamId, setTeamId] = useState('');
+  const [stateName, setStateName] = useState('');
   const [district, setDistrict] = useState('');
   const [constituency, setConstituency] = useState('');
   const [locationId, setLocationId] = useState('');
-  const [assignedToId, setAssignedToId] = useState('');
+  const [assignedToIds, setAssignedToIds] = useState<string[]>([]);
   const [title, setTitle] = useState('');
   const [instructions, setInstructions] = useState('');
   const [priority, setPriority] = useState<TaskPriority>('medium');
+  const [startAt, setStartAt] = useState('');
   const [deadline, setDeadline] = useState('');
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [editParentCampaignId, setEditParentCampaignId] = useState('');
-  const [selectedWorkerId, setSelectedWorkerId] = useState('');
+  const [selectedWorkerIds, setSelectedWorkerIds] = useState<string[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
@@ -100,12 +105,9 @@ export default function TasksManagementPage() {
   });
 
   const { data: areas = [] } = useQuery({
-    queryKey: ['tasks-survey-areas', district],
+    queryKey: ['tasks-survey-areas'],
     enabled: showCreate,
-    queryFn: () => {
-      const q = district ? `?district=${encodeURIComponent(district)}` : '';
-      return apiFetch<SurveyAreaOption[]>(`/tracking/areas${q}`);
-    },
+    queryFn: () => apiFetch<SurveyAreaOption[]>('/tracking/areas'),
   });
 
   const { data: assignableWorkers = [] } = useQuery<WorkerOption[]>({
@@ -142,10 +144,16 @@ export default function TasksManagementPage() {
     },
   });
 
-  const allDistricts = catalog.flatMap((st) => st.districts);
-  const selectedDistrictObj = allDistricts.find((d) => d.name === district);
-  const matchingAreas = areas.filter((a) => !surveyId || a.survey_id === surveyId);
+  const selectedStateCatalog = catalog.find((item) => item.state === stateName);
+  const selectedDistrictObj = selectedStateCatalog?.districts.find((d) => d.name === district);
+  const matchingAreas = areas.filter(
+    (a) =>
+      (!surveyId || a.survey_id === surveyId) &&
+      (!stateName || a.state === stateName) &&
+      (!district || a.district === district),
+  );
   const mainCampaigns = surveys.filter((s) => !s.parent_survey_id);
+  const selectedArea = matchingAreas.find((area) => area.id === locationId);
   const questionnairesForCampaign = parentCampaignId
     ? surveys.filter((s) => s.parent_survey_id === parentCampaignId || s.id === parentCampaignId)
     : surveys;
@@ -163,10 +171,11 @@ export default function TasksManagementPage() {
           survey_id: surveyId,
           team_id: teamId || null,
           location_id: locationId || null,
-          assigned_to_id: canAssignTasks && assignedToId ? assignedToId : null,
+          assigned_to_ids: canAssignTasks ? assignedToIds : [],
           title: title.trim(),
           instructions: mergedInstructions || null,
           priority,
+          start_at: startAt ? new Date(startAt).toISOString() : null,
           deadline: deadline ? new Date(deadline).toISOString() : null,
         }),
       });
@@ -177,11 +186,19 @@ export default function TasksManagementPage() {
       setSurveyId('');
       setTitle('');
       setInstructions('');
-      setAssignedToId('');
+      setAssignedToIds([]);
+      setStartAt('');
+      setDeadline('');
+      setTeamId('');
+      setStateName('');
       setDistrict('');
       setConstituency('');
       setLocationId('');
-      setMsg(canAssignTasks && assignedToId ? 'Task created and assigned.' : 'Task created.');
+      setMsg(
+        canAssignTasks && assignedToIds.length
+          ? `Task created and assigned to ${assignedToIds.length} worker${assignedToIds.length === 1 ? '' : 's'}.`
+          : 'Task created.',
+      );
       setErrMsg(null);
       queryClient.invalidateQueries({ queryKey: ['tasks'] });
       queryClient.invalidateQueries({ queryKey: ['worker-tasks'] });
@@ -193,26 +210,26 @@ export default function TasksManagementPage() {
   const assignTask = useMutation({
     mutationFn: ({
       taskId,
-      workerId,
+      workerIds,
       parentId,
     }: {
       taskId: string;
-      workerId: string;
+      workerIds: string[];
       parentId: string;
     }) =>
       apiFetch(`/tasks/${taskId}/assign`, {
         method: 'POST',
         body: JSON.stringify({
           parent_campaign_id: parentId || null,
-          assigned_to_id: workerId,
+          assigned_to_ids: workerIds,
           note: 'Worker assigned from Task Management',
         }),
       }),
     onSuccess: () => {
       setEditingTaskId(null);
       setEditParentCampaignId('');
-      setSelectedWorkerId('');
-      setMsg('Task assigned to field worker successfully.');
+      setSelectedWorkerIds([]);
+      setMsg('Task assignment updated successfully.');
       setErrMsg(null);
       queryClient.invalidateQueries({ queryKey: ['tasks'] });
       queryClient.invalidateQueries({ queryKey: ['worker-tasks'] });
@@ -236,6 +253,21 @@ export default function TasksManagementPage() {
     onError: (err) => setErrMsg(err instanceof ApiError ? err.message : 'Unable to cancel task'),
   });
 
+  const setTaskPaused = useMutation({
+    mutationFn: ({ id, status }: { id: string; status: 'paused' | 'in_progress' }) =>
+      apiFetch(`/tasks/${id}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status, note: status === 'paused' ? 'Paused by manager' : 'Resumed by manager' }),
+      }),
+    onSuccess: () => {
+      setMsg('Task status updated.');
+      setErrMsg(null);
+      queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      queryClient.invalidateQueries({ queryKey: ['tracking-live'] });
+    },
+    onError: (err) => setErrMsg(err instanceof ApiError ? err.message : 'Unable to update task status'),
+  });
+
   const resendTaskNotification = useMutation({
     mutationFn: (id: string) =>
       apiFetch<TaskSummary>(`/tasks/${id}/resend-notification`, {
@@ -244,6 +276,9 @@ export default function TasksManagementPage() {
     onSuccess: (updated) => {
       if (updated.notification_status === 'sent') {
         setMsg(`Assignment email delivered to ${updated.assigned_to_email ?? 'worker'}.`);
+        setErrMsg(null);
+      } else if (updated.notification_status === 'pending') {
+        setMsg('Assignment email queued for delivery.');
         setErrMsg(null);
       } else {
         setMsg(null);
@@ -388,7 +423,7 @@ export default function TasksManagementPage() {
                 ))}
               </select>
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <div>
                 <label className="block text-xs font-semibold uppercase mb-1">Priority</label>
                 <select
@@ -403,6 +438,15 @@ export default function TasksManagementPage() {
                 </select>
               </div>
               <div>
+                <label className="block text-xs font-semibold uppercase mb-1">Start Date</label>
+                <input
+                  type="datetime-local"
+                  value={startAt}
+                  onChange={(e) => setStartAt(e.target.value)}
+                  className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-2 py-2 text-xs"
+                />
+              </div>
+              <div>
                 <label className="block text-xs font-semibold uppercase mb-1">Deadline</label>
                 <input
                   type="datetime-local"
@@ -413,6 +457,26 @@ export default function TasksManagementPage() {
               </div>
             </div>
             <div>
+              <label className="block text-xs font-semibold uppercase mb-1">State</label>
+              <select
+                value={stateName}
+                onChange={(e) => {
+                  setStateName(e.target.value);
+                  setDistrict('');
+                  setConstituency('');
+                  setLocationId('');
+                }}
+                className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-3 py-2"
+              >
+                <option value="">All States</option>
+                {catalog.map((state) => (
+                  <option key={state.state} value={state.state}>
+                    {state.state}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
               <label className="block text-xs font-semibold uppercase mb-1">District</label>
               <select
                 value={district}
@@ -421,10 +485,11 @@ export default function TasksManagementPage() {
                   setConstituency('');
                   setLocationId('');
                 }}
+                disabled={!selectedStateCatalog}
                 className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-3 py-2"
               >
-                <option value="">All Districts</option>
-                {allDistricts.map((d) => (
+                <option value="">Select district...</option>
+                {(selectedStateCatalog?.districts ?? []).map((d) => (
                   <option key={d.name} value={d.name}>
                     {d.name}
                   </option>
@@ -466,6 +531,19 @@ export default function TasksManagementPage() {
                   ))}
                 </select>
               )}
+              {selectedArea && (
+                <div className="mt-2 rounded-lg border border-[#B9F12F]/40 bg-[#F2F0E9]/10 px-3 py-2 text-xs">
+                  <p className="font-bold">{selectedArea.area_name || selectedArea.name}</p>
+                  <p className="opacity-80">
+                    {[selectedArea.state, selectedArea.district, selectedArea.constituency, selectedArea.village, selectedArea.ward]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                  <p className="mt-1 text-[10px] opacity-70">
+                    This saved area and its configured boundary will be linked to the assignment.
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 
@@ -474,20 +552,29 @@ export default function TasksManagementPage() {
             <div className="rounded-xl bg-[#F2F0E9]/10 p-4 space-y-3">
               <div>
                 <label className="block text-xs font-semibold uppercase mb-1">
-                  Assign Active Field Worker (Optional)
+                  Assign Active Field Workers (Optional)
                 </label>
                 <select
-                  value={assignedToId}
-                  onChange={(e) => setAssignedToId(e.target.value)}
-                  className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-3 py-2 text-sm"
+                  multiple
+                  size={Math.min(5, Math.max(assignableWorkers.length, 2))}
+                  value={assignedToIds}
+                  onChange={(e) =>
+                    setAssignedToIds(
+                      Array.from(e.currentTarget.selectedOptions, (option) => option.value),
+                    )
+                  }
+                  className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-3 py-2 text-sm min-h-24"
                 >
-                  <option value="">Leave Unassigned (Pending)</option>
                   {assignableWorkers.map((w) => (
                     <option key={w.id} value={w.id}>
                       {w.full_name} ({w.email})
                     </option>
                   ))}
                 </select>
+                <p className="mt-1 text-[11px] opacity-75">
+                  Select one or more workers. Their active task counts appear below to help avoid
+                  overlapping schedules.
+                </p>
               </div>
               <div className="flex items-center gap-2 text-xs font-bold text-[#B9F12F]">
                 <Sparkles className="h-4 w-4" />
@@ -501,9 +588,15 @@ export default function TasksManagementPage() {
                     <button
                       key={rec.worker_id}
                       type="button"
-                      onClick={() => setAssignedToId(rec.worker_id)}
+                      onClick={() =>
+                        setAssignedToIds((current) =>
+                          current.includes(rec.worker_id)
+                            ? current.filter((id) => id !== rec.worker_id)
+                            : [...current, rec.worker_id],
+                        )
+                      }
                       className={`text-left rounded-lg p-3 text-xs border transition-colors ${
-                        assignedToId === rec.worker_id
+                        assignedToIds.includes(rec.worker_id)
                           ? 'bg-[#B9F12F] text-[#0B3048] border-[#B9F12F]'
                           : 'border-[#F2F0E9]/20 hover:border-[#B9F12F]'
                       }`}
@@ -511,6 +604,9 @@ export default function TasksManagementPage() {
                       <div className="font-bold flex justify-between">
                         <span>{rec.full_name}</span>
                         <span>Score: {rec.score}</span>
+                      </div>
+                      <div className="opacity-80 mt-0.5">
+                        Active assignments: {rec.active_task_count}
                       </div>
                       <div className="opacity-80 mt-0.5">{rec.reasons.join(' · ')}</div>
                     </button>
@@ -554,6 +650,7 @@ export default function TasksManagementPage() {
           'assigned',
           'accepted',
           'in_progress',
+          'paused',
           'submitted',
           'completed',
           'rejected',
@@ -646,7 +743,7 @@ export default function TasksManagementPage() {
                           ? 'Email sent'
                           : t.notification_status === 'failed'
                             ? 'Delivery failed'
-                            : 'Email pending'}
+                            : 'Email queued'}
                       </span>
                     )}
                   </div>
@@ -654,12 +751,28 @@ export default function TasksManagementPage() {
                     Main Campaign: {t.parent_campaign_title || t.survey_title} · Survey: {t.survey_title} · Assignee: {t.assigned_to_name || 'Unassigned'}
                     {t.assigned_to_email ? ` (${t.assigned_to_email})` : ''}
                     {t.location_name ? ` · Area: ${t.location_name}` : ''}
+                    {t.start_at ? ` · Starts: ${new Date(t.start_at).toLocaleString()}` : ''}
                     {t.deadline ? ` · Due: ${new Date(t.deadline).toLocaleString()}` : ''}
                   </p>
                 </div>
 
                 {!['completed', 'cancelled'].includes(t.status) && (
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {canAssignTasks && ['assigned', 'accepted', 'in_progress', 'paused'].includes(t.status) && (
+                      <button
+                        type="button"
+                        disabled={setTaskPaused.isPending}
+                        onClick={() =>
+                          setTaskPaused.mutate({
+                            id: t.id,
+                            status: t.status === 'paused' ? 'in_progress' : 'paused',
+                          })
+                        }
+                        className="rounded-lg border border-[#0B3048]/25 dark:border-[#F2F0E9]/25 px-3 py-1.5 text-xs font-semibold"
+                      >
+                        {t.status === 'paused' ? 'Resume' : 'Pause'}
+                      </button>
+                    )}
                     {t.assigned_to_id && (
                       <Link
                         to={isAdmin ? '/admin/tracking' : '/supervisor/tracking'}
@@ -687,17 +800,23 @@ export default function TasksManagementPage() {
                           if (editingTaskId === t.id) {
                             setEditingTaskId(null);
                             setEditParentCampaignId('');
-                            setSelectedWorkerId('');
+                            setSelectedWorkerIds([]);
                           } else {
                             setEditingTaskId(t.id);
                             setEditParentCampaignId(t.parent_campaign_id ?? t.survey_id);
-                            setSelectedWorkerId(t.assigned_to_id ?? '');
+                            setSelectedWorkerIds(
+                              t.assignment_group_worker_ids?.length
+                                ? t.assignment_group_worker_ids
+                                : t.assigned_to_id
+                                  ? [t.assigned_to_id]
+                                  : [],
+                            );
                           }
                         }}
                         className="inline-flex items-center gap-1 rounded-lg bg-[#B9F12F] text-[#0B3048] px-3 py-1.5 text-xs font-bold hover:opacity-90"
                       >
                         <UserCheck className="h-3.5 w-3.5" />
-                        {t.assigned_to_id ? 'Edit Worker' : 'Assign Worker'}
+                        {t.assigned_to_id ? 'Edit Workers' : 'Assign Workers'}
                       </button>
                     )}
                     <button
@@ -737,12 +856,17 @@ export default function TasksManagementPage() {
                       ))}
                   </select>
                   <select
+                    multiple
+                    size={Math.min(4, Math.max(assignableWorkers.length, 2))}
                     aria-label="Select Field Worker"
-                    value={selectedWorkerId}
-                    onChange={(e) => setSelectedWorkerId(e.target.value)}
+                    value={selectedWorkerIds}
+                    onChange={(e) =>
+                      setSelectedWorkerIds(
+                        Array.from(e.currentTarget.selectedOptions, (option) => option.value),
+                      )
+                    }
                     className="flex-1 min-w-0 rounded-lg border border-[#0B3048]/25 bg-white dark:bg-[#F2F0E9] text-[#0B3048] px-3 py-1.5 text-xs font-medium"
                   >
-                    <option value="">Select active field worker...</option>
                     {assignableWorkers.map((w) => (
                       <option key={w.id} value={w.id}>
                         {w.full_name} ({w.email})
@@ -752,11 +876,11 @@ export default function TasksManagementPage() {
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      disabled={!selectedWorkerId || !editParentCampaignId || assignTask.isPending}
+                      disabled={!editParentCampaignId || assignTask.isPending}
                       onClick={() =>
                         assignTask.mutate({
                           taskId: t.id,
-                          workerId: selectedWorkerId,
+                          workerIds: selectedWorkerIds,
                           parentId: editParentCampaignId,
                         })
                       }
@@ -769,7 +893,7 @@ export default function TasksManagementPage() {
                       onClick={() => {
                         setEditingTaskId(null);
                         setEditParentCampaignId('');
-                        setSelectedWorkerId('');
+                        setSelectedWorkerIds([]);
                       }}
                       className="rounded-lg border border-[#0B3048]/25 dark:border-[#F2F0E9]/25 px-3 py-1.5 text-xs font-semibold"
                     >
