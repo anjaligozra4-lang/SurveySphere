@@ -46,7 +46,16 @@ test.describe('Field Companion & Admin Live Tracking Maps', () => {
         return route.fulfill({ json: WORKER_USER });
       }
       if (url.includes('/tasks')) {
-        return route.fulfill({ json: [] });
+        return route.fulfill({
+          json: [
+            {
+              id: 'task-worker-1',
+              title: 'Ward 5 Household Survey',
+              status: 'in_progress',
+              survey_title: 'Household Questionnaire',
+            },
+          ],
+        });
       }
       if (url.includes('/tracking/sessions/start')) {
         return route.fulfill({ json: { id: 'sess-worker-1' } });
@@ -127,6 +136,18 @@ test.describe('Field Companion & Admin Live Tracking Maps', () => {
     await page.route('**/api/v1/**', async (route) => {
       const url = route.request().url();
       if (url.endsWith('/auth/me')) return route.fulfill({ json: WORKER_USER });
+      if (url.includes('/tasks')) {
+        return route.fulfill({
+          json: [
+            {
+              id: 'task-worker-denied',
+              title: 'Ward 5 Household Survey',
+              status: 'in_progress',
+              survey_title: 'Household Questionnaire',
+            },
+          ],
+        });
+      }
       if (url.includes('/tracking/sessions/start')) return route.fulfill({ json: { id: 'sess-denied' } });
       return route.fulfill({ json: [] });
     });
@@ -240,7 +261,7 @@ test.describe('Field Companion & Admin Live Tracking Maps', () => {
     // Select worker to inspect full telemetry details
     await page.getByRole('button', { name: /Consented Worker/i }).click();
     await expect(page.getByText('Consented Worker — Field Telemetry')).toBeVisible();
-    await expect(page.getByText('Ward 5 Household Survey', { exact: true })).toBeVisible();
+    await expect(page.locator('section').getByText('Ward 5 Household Survey', { exact: true })).toBeVisible();
     await expect(page.getByText('Main Campaign: Punjab Main Campaign', { exact: true })).toBeVisible();
     await expect(page.getByText(/Ludhiana · Ludhiana West/)).toBeVisible();
     await expect(page.getByText('±12 m')).toBeVisible();

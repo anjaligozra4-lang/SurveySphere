@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 
 from fastapi import FastAPI, Request
@@ -10,6 +11,7 @@ from app.api.v1 import api_router
 from app.api.v1.tracking import ws_router as tracking_ws_router
 from app.core.config import get_settings
 from app.core.database import engine
+from app.services.email_outbox_service import run_email_outbox_worker
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -18,8 +20,16 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.upload_path.mkdir(parents=True, exist_ok=True)
-    yield
-    await engine.dispose()
+    worker = asyncio.create_task(run_email_outbox_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+        await engine.dispose()
 
 
 _is_prod_locked = settings.APP_ENV.strip().lower() == "production" and not settings.DEBUG

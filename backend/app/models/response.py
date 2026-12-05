@@ -49,6 +49,8 @@ class SurveyResponse(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     gps_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     gps_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     gps_accuracy_meters: Mapped[float | None] = mapped_column(Float, nullable=True)
+    location_verification_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    location_verification_details: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     is_offline_sync: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     quality_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     risk_level: Mapped[str | None] = mapped_column(String(20), nullable=True)  # low | medium | high

@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.permissions import ROLE_ADMIN, ROLE_FIELD_WORKER, ROLE_SUPERVISOR
 from app.models.quality import ResponseReview
 from app.models.response import Attachment, ResponseAnswer, SurveyResponse
-from app.models.survey import Question, SurveyAssignment, SurveyVersion
+from app.models.survey import Question, SurveyAssignment, SurveyLocation, SurveyVersion
 from app.models.task import Task, TaskHistory
 from app.models.team import Team
 from app.models.user import User
@@ -30,6 +30,9 @@ from app.schemas.responses import (
 )
 from app.services.audit_service import record_audit_log
 from app.services.quality_service import evaluate_response_quality
+from app.services.task_service import notify_task_worker_event
+from app.services.tracking_service import _point_in_geojson_polygon, haversine_km
+from app.services.notification_service import create_notification
 
 settings = get_settings()
 
@@ -62,6 +65,8 @@ def serialize_response(resp: SurveyResponse) -> SurveyResponseOut:
         gps_latitude=resp.gps_latitude,
         gps_longitude=resp.gps_longitude,
         gps_accuracy_meters=resp.gps_accuracy_meters,
+        location_verification_status=getattr(resp, "location_verification_status", None),
+        location_verification_details=getattr(resp, "location_verification_details", None),
         is_offline_sync=resp.is_offline_sync,
         quality_score=resp.quality_score,
         risk_level=resp.risk_level,
@@ -113,6 +118,74 @@ def serialize_response(resp: SurveyResponse) -> SurveyResponseOut:
         created_at=resp.created_at,
         updated_at=resp.updated_at,
     )
+
+
+async def _verify_response_location(
+    db: AsyncSession, *, response: SurveyResponse, task: Task | None
+) -> None:
+    if task is None or task.location_id is None:
+        response.location_verification_status = "not_configured"
+        response.location_verification_details = {"reason": "No assigned survey area"}
+        return
+    location = await db.scalar(
+        select(SurveyLocation).where(SurveyLocation.id == task.location_id)
+    )
+    if location is None or not location.is_active:
+        response.location_verification_status = "not_configured"
+        response.location_verification_details = {"reason": "Assigned survey area is unavailable"}
+        return
+    if response.gps_latitude is None or response.gps_longitude is None:
+        response.location_verification_status = "unavailable"
+        response.location_verification_details = {
+            "location_id": str(location.id),
+            "reason": "Submission did not include GPS coordinates",
+        }
+        return
+
+    accuracy = response.gps_accuracy_meters
+    accuracy_limit = getattr(location, "accuracy_threshold_meters", 100) or 100
+    details: dict[str, object] = {
+        "location_id": str(location.id),
+        "accuracy_meters": accuracy,
+        "accuracy_limit_meters": accuracy_limit,
+    }
+    if accuracy is None:
+        response.location_verification_status = "uncertain"
+        details["reason"] = "GPS accuracy was not reported"
+        response.location_verification_details = details
+        return
+    if accuracy > accuracy_limit:
+        response.location_verification_status = "inaccurate"
+        details["reason"] = "Reported GPS accuracy exceeds the survey area's threshold"
+        response.location_verification_details = details
+        return
+
+    if location.boundary_geojson:
+        inside = _point_in_geojson_polygon(
+            response.gps_latitude,
+            response.gps_longitude,
+            location.boundary_geojson,
+        )
+        if inside is None:
+            response.location_verification_status = "uncertain"
+            details["reason"] = "The assigned polygon boundary could not be evaluated"
+        else:
+            response.location_verification_status = "inside_area" if inside else "outside_area"
+    else:
+        distance_meters = haversine_km(
+            location.latitude,
+            location.longitude,
+            response.gps_latitude,
+            response.gps_longitude,
+        ) * 1000
+        details["distance_meters"] = round(distance_meters, 1)
+        if distance_meters - accuracy > location.radius_meters:
+            response.location_verification_status = "outside_area"
+        elif distance_meters + accuracy <= location.radius_meters:
+            response.location_verification_status = "inside_area"
+        else:
+            response.location_verification_status = "uncertain"
+    response.location_verification_details = details
 
 
 def _response_load_options():
@@ -339,6 +412,12 @@ async def submit_response(
                 note="Survey response submitted",
             )
         )
+        from app.services.tracking_service import stop_active_sessions_for_task
+
+        await stop_active_sessions_for_task(
+            db, task_id=task.id, actor_id=worker.id, task_status=task.status
+        )
+    await _verify_response_location(db, response=resp, task=task)
 
     await evaluate_response_quality(db, resp)
 
@@ -348,8 +427,26 @@ async def submit_response(
         action="responses.submitted",
         resource_type="survey_response",
         resource_id=str(resp.id),
+        metadata={"location_verification_status": resp.location_verification_status},
         ip_address=ip_address,
     )
+    if task is not None:
+        await notify_task_worker_event(
+            db,
+            task=task,
+            worker=worker,
+            event_type="task_submitted",
+            event_note="Your survey response has been submitted successfully.",
+            event_key=f"response-submitted:{resp.id}",
+        )
+        await create_notification(
+            db,
+            user_id=task.assigned_by_id,
+            notif_type="response_submitted",
+            title="Survey Response Submitted",
+            body=f"{worker.full_name} submitted a response for {task.title}.",
+            link_url="/admin/responses",
+        )
     await db.commit()
     final_resp = await _fetch_response_by_id(db, resp.id, populate_existing=True)
     assert final_resp is not None
@@ -582,8 +679,9 @@ async def sync_offline_batch(
         assert reloaded is not None
         resp = reloaded
         await evaluate_response_quality(db, resp)
+        await _verify_response_location(db, response=resp, task=task)
 
-        if task.status in {"assigned", "accepted", "in_progress", "rejected"}:
+        if task.status in {"assigned", "accepted", "in_progress", "paused", "rejected"}:
             prev = task.status
             task.status = "submitted"
             db.add(
@@ -595,6 +693,11 @@ async def sync_offline_batch(
                     note="Offline response synchronized",
                 )
             )
+            from app.services.tracking_service import stop_active_sessions_for_task
+
+            await stop_active_sessions_for_task(
+                db, task_id=task.id, actor_id=worker.id, task_status=task.status
+            )
 
         await record_audit_log(
             db,
@@ -602,7 +705,24 @@ async def sync_offline_batch(
             action="responses.offline_synced",
             resource_type="survey_response",
             resource_id=str(resp.id),
+            metadata={"location_verification_status": resp.location_verification_status},
             ip_address=ip_address,
+        )
+        await notify_task_worker_event(
+            db,
+            task=task,
+            worker=worker,
+            event_type="task_submitted",
+            event_note="Your offline survey response has synchronized successfully.",
+            event_key=f"response-submitted:{resp.id}",
+        )
+        await create_notification(
+            db,
+            user_id=task.assigned_by_id,
+            notif_type="response_submitted",
+            title="Survey Response Submitted",
+            body=f"{worker.full_name} submitted a response for {task.title}.",
+            link_url="/admin/responses",
         )
         results.append(
             OfflineSyncItemResult(

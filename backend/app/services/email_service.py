@@ -155,3 +155,14 @@ async def send_registration_verification_email(
         f"Support: {settings.EMAIL_FROM}\n"
     )
     return await _send_smtp_message(msg, context_label="registration verification")
+
+
+async def send_notification_email(
+    *, recipient_email: str, subject: str, body: str
+) -> tuple[bool, str | None]:
+    msg = EmailMessage()
+    msg["From"] = f"{settings.APP_NAME} <{settings.EMAIL_FROM}>"
+    msg["To"] = recipient_email
+    msg["Subject"] = subject[:255]
+    msg.set_content(body)
+    return await _send_smtp_message(msg, context_label="task notification")

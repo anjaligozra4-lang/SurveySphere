@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { HelpCircle, MapPin, Play } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { HelpCircle, MapPin, Pause, Play, RotateCcw } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
 import { apiFetch, ApiError } from '@/api/client';
+import { AssignedAreaMap } from '@/components/AssignedAreaMap';
 import { WorkerTrackingBanner } from '@/components/WorkerTrackingBanner';
 import type { TaskSummary } from '@/types/task';
 
@@ -100,20 +101,33 @@ export default function WorkerTasksPage() {
 
               {t.instructions && <p className="text-xs opacity-80">{t.instructions}</p>}
 
-              {(t.location_name || t.location_district || t.location_constituency || t.deadline) && (
+              {(t.location_name || t.location_district || t.location_constituency || t.deadline || t.start_at) && (
                 <div className="text-xs flex flex-wrap items-center gap-x-3 gap-y-1 opacity-75">
                   {(t.location_name || t.location_district || t.location_constituency) && (
                     <span className="inline-flex items-center gap-1.5">
                       <MapPin className="h-3.5 w-3.5" />
-                      {[t.location_name, t.location_constituency, t.location_district]
+                      {[t.location_name, t.location_constituency, t.location_district, t.location_state]
                         .filter(Boolean)
                         .join(' · ')}
                     </span>
                   )}
                   <span className="capitalize">Priority: {t.priority}</span>
+                  {t.assigned_at && <span>Assigned: {new Date(t.assigned_at).toLocaleString()}</span>}
+                  {t.start_at && <span>Starts: {new Date(t.start_at).toLocaleString()}</span>}
                   {t.deadline && <span>Due: {new Date(t.deadline).toLocaleString()}</span>}
                 </div>
               )}
+              {t.location_latitude != null &&
+                t.location_longitude != null &&
+                t.location_id && (
+                  <AssignedAreaMap
+                    latitude={t.location_latitude}
+                    longitude={t.location_longitude}
+                    radiusMeters={t.location_radius_meters}
+                    boundary={t.location_boundary_geojson ?? null}
+                    label={t.location_name || t.title}
+                  />
+                )}
 
               <div className="flex flex-wrap gap-2 pt-1">
                 {t.status === 'assigned' && (
@@ -128,6 +142,7 @@ export default function WorkerTasksPage() {
                 {['assigned', 'accepted', 'in_progress', 'rejected'].includes(t.status) && (
                   <button
                     type="button"
+                    disabled={Boolean(t.start_at && Date.parse(t.start_at) > Date.now())}
                     onClick={async () => {
                       if (t.status === 'assigned') {
                         await transition.mutateAsync({ id: t.id, status: 'accepted' });
@@ -140,8 +155,36 @@ export default function WorkerTasksPage() {
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#B9F12F] text-[#0B3048] px-4 py-2 text-xs font-bold"
                   >
                     <Play className="h-3.5 w-3.5" />
-                    Conduct Survey
+                    {t.start_at && Date.parse(t.start_at) > Date.now() ? 'Not Started Yet' : 'Conduct Survey'}
                   </button>
+                )}
+                {t.status === 'in_progress' && (
+                  <button
+                    type="button"
+                    onClick={() => transition.mutate({ id: t.id, status: 'paused' })}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#0B3048]/25 px-3.5 py-2 text-xs font-semibold"
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    Pause Work
+                  </button>
+                )}
+                {t.status === 'paused' && (
+                  <button
+                    type="button"
+                    onClick={() => transition.mutate({ id: t.id, status: 'in_progress' })}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#0B3048]/25 px-3.5 py-2 text-xs font-semibold"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Resume Work
+                  </button>
+                )}
+                {['submitted', 'under_review', 'completed', 'rejected'].includes(t.status) && (
+                  <Link
+                    to="/worker/submissions"
+                    className="rounded-lg border border-[#0B3048]/25 px-3.5 py-2 text-xs font-semibold"
+                  >
+                    View Submission History
+                  </Link>
                 )}
                 <button
                   type="button"

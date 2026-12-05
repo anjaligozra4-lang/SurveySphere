@@ -24,7 +24,10 @@ class TrackingSession(Base, UUIDPrimaryKeyMixin):
     )
     status: Mapped[str] = mapped_column(
         String(20), default="active", nullable=False, index=True
-    )  # active | stopped | expired
+    )  # active | paused | stopped | expired
+    location_status: Mapped[str] = mapped_column(
+        String(30), default="unavailable", nullable=False
+    )
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now(), nullable=False
     )
@@ -55,6 +58,9 @@ class LocationUpdate(Base):
     accuracy_meters: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     speed_mps: Mapped[float | None] = mapped_column(Float, nullable=True)
     heading_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now(), nullable=False
+    )
     recorded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now(), nullable=False, index=True
     )

@@ -23,6 +23,7 @@ interface QueuedPing {
   accuracy_meters: number | null;
   speed_mps: number | null;
   heading_deg: number | null;
+  recorded_at: string;
 }
 
 interface TelemetrySample extends QueuedPing {
@@ -57,25 +58,24 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
   const lastSentAtRef = useRef<number>(0);
   const queueRef = useRef<QueuedPing[]>([]);
 
-  const { data: workerTasks = [] } = useQuery({
+  const { data: workerTasks = [], isError: taskListError } = useQuery({
     queryKey: ['worker-tracking-tasks'],
-    queryFn: () => apiFetch<TaskSummary[]>('/tasks').catch(() => []),
+    queryFn: () => apiFetch<TaskSummary[]>('/tasks'),
     enabled: !taskId,
   });
 
   const activeTasks = useMemo(
-    () =>
-      workerTasks.filter(
-        (t) => t.status !== 'completed' && t.status !== 'cancelled'
-      ),
+    () => workerTasks.filter((t) => t.status === 'in_progress'),
     [workerTasks]
   );
 
   useEffect(() => {
     if (taskId) {
       setSelectedTaskId(taskId);
+    } else if (!selectedTaskId && activeTasks.length > 0) {
+      setSelectedTaskId(activeTasks[0].id);
     }
-  }, [taskId]);
+  }, [taskId, activeTasks, selectedTaskId]);
 
   useEffect(() => {
     if (!navigator.geolocation) {
@@ -124,6 +124,43 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
     [clearWatch]
   );
 
+  const reportLocationStatus = useCallback(async (locationStatus: 'permission_denied' | 'unavailable') => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      await apiFetch(`/tracking/sessions/${sid}/location-status`, {
+        method: 'POST',
+        body: JSON.stringify({ location_status: locationStatus }),
+      });
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError
+          ? `Unable to report GPS status: ${err.message}`
+          : 'Unable to report GPS status.',
+      );
+    }
+  }, []);
+
+  const { data: trackingTask } = useQuery({
+    queryKey: ['tracking-session-task', taskId || selectedTaskId],
+    enabled: Boolean(sessionId && (taskId || selectedTaskId)),
+    queryFn: () =>
+      apiFetch<TaskSummary>(`/tasks/${taskId || selectedTaskId}`),
+    refetchInterval: 15_000,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (
+      !sessionId ||
+      !trackingTask ||
+      !['paused', 'completed', 'cancelled', 'submitted', 'under_review'].includes(trackingTask.status)
+    ) {
+      return;
+    }
+    terminateLocalSession('Task is no longer active. Browser GPS tracking has stopped.');
+  }, [sessionId, trackingTask, terminateLocalSession]);
+
   const sendPing = useCallback(
     async (sid: string, payload: QueuedPing, fromQueue = false): Promise<boolean> => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -166,11 +203,18 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
     const pending = [...queueRef.current];
     queueRef.current = [];
     setQueuedCount(0);
-    for (let i = 0; i < pending.length; i += 1) {
-      const ok = await sendPing(sid, pending[i], true);
+    const fresh = pending.filter((sample) => {
+      const age = Date.now() - Date.parse(sample.recorded_at);
+      return Number.isFinite(age) && age >= -120_000 && age <= 120_000;
+    });
+    if (fresh.length < pending.length) {
+      setStatusNotice('Older offline GPS samples were discarded; only fresh locations are transmitted.');
+    }
+    for (let i = 0; i < fresh.length; i += 1) {
+      const ok = await sendPing(sid, fresh[i], true);
       if (!ok) {
         if (sessionIdRef.current) {
-          queueRef.current = [...pending.slice(i), ...queueRef.current].slice(
+          queueRef.current = [...fresh.slice(i), ...queueRef.current].slice(
             -MAX_QUEUED_PINGS
           );
           setQueuedCount(queueRef.current.length);
@@ -205,6 +249,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
       if (!navigator.geolocation) {
         setGpsPerm('unavailable');
         setErrorMsg('Browser geolocation is unavailable on this device.');
+        void reportLocationStatus('unavailable');
         return;
       }
       clearWatch();
@@ -223,6 +268,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
               ? pos.coords.heading
               : null,
           timestamp: new Date().toLocaleTimeString(),
+          recorded_at: new Date().toISOString(),
         };
         setTelemetry(sample);
         setErrorMsg(null);
@@ -233,9 +279,10 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
           void sendPing(sid, {
             latitude: sample.latitude,
             longitude: sample.longitude,
-            accuracy_meters: sample.accuracy_meters,
+            accuracy_meters: sample.accuracy_meters ?? 0,
             speed_mps: sample.speed_mps,
             heading_deg: sample.heading_deg,
+            recorded_at: sample.recorded_at,
           });
         }
       };
@@ -250,6 +297,10 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
           setErrorMsg('GPS lock timed out. Waiting for next hardware position fix.');
         } else {
           setErrorMsg('Unable to acquire device GPS signal right now.');
+          void reportLocationStatus('unavailable');
+        }
+        if (geoErr.code === geoErr.PERMISSION_DENIED) {
+          void reportLocationStatus('permission_denied');
         }
       };
 
@@ -289,7 +340,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
         }
       );
     },
-    [clearWatch, sendPing]
+    [clearWatch, reportLocationStatus, sendPing]
   );
 
   const startTracking = async () => {
@@ -298,6 +349,10 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
     setStatusNotice(null);
     try {
       const targetTaskId = (taskId || selectedTaskId).trim() || null;
+      if (!targetTaskId) {
+        setErrorMsg('Start an assigned task before enabling location tracking.');
+        return;
+      }
       const res = await apiFetch<{ id: string }>('/tracking/sessions/start', {
         method: 'POST',
         body: JSON.stringify({ task_id: targetTaskId, consent_given: true }),
@@ -332,6 +387,41 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
     }
   };
 
+  const pauseTracking = async () => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    clearWatch();
+    queueRef.current = [];
+    setQueuedCount(0);
+    setIsPaused(true);
+    setStatusNotice('Tracking paused by field worker. No GPS updates are sent while paused.');
+    try {
+      await apiFetch(`/tracking/sessions/${sid}/pause`, { method: 'POST' });
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError
+          ? `Tracking stopped locally, but the server could not confirm the pause: ${err.message}`
+          : 'Tracking stopped locally, but the server could not confirm the pause.',
+      );
+    }
+  };
+
+  const resumeTracking = async () => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      await apiFetch(`/tracking/sessions/${sid}/resume`, { method: 'POST' });
+      setIsPaused(false);
+      setStatusNotice(null);
+      setErrorMsg(null);
+      startWatch(sid);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError ? err.message : 'Unable to resume tracking session.',
+      );
+    }
+  };
+
   const permissionBadgeClass =
     gpsPerm === 'granted'
       ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/30'
@@ -356,7 +446,9 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
                   {sessionId
                     ? isPaused
                       ? 'Work Location Tracking Paused'
-                      : 'Work Location Tracking Active'
+                      : gpsPerm === 'denied' || gpsPerm === 'unavailable'
+                        ? 'Work Session Active · Location Unavailable'
+                        : 'Work Location Tracking Active'
                     : 'Location Tracking Paused'}
                 </span>
               </p>
@@ -387,11 +479,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
               {isPaused ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setIsPaused(false);
-                    setStatusNotice(null);
-                    startWatch(sessionId);
-                  }}
+                  onClick={() => void resumeTracking()}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 px-3 py-2 text-xs font-bold hover:bg-white/10"
                 >
                   <Play className="h-3.5 w-3.5" />
@@ -400,11 +488,7 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    clearWatch();
-                    setIsPaused(true);
-                    setStatusNotice('Tracking paused by field worker. No GPS updates are sent while paused.');
-                  }}
+                  onClick={() => void pauseTracking()}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-white/25 px-3 py-2 text-xs font-bold hover:bg-white/10"
                 >
                   <Pause className="h-3.5 w-3.5" />
@@ -510,13 +594,18 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
 
       {showConsent && !sessionId && (
         <div className="rounded-xl bg-[var(--ss-bg-page)] text-[var(--ss-text-primary)] border border-[var(--ss-border)] p-4 space-y-3 text-xs">
+          {!taskId && taskListError && (
+            <p className="text-[11px] text-[#E06E5B]">
+              Could not load your active tasks. Refresh the page before starting location tracking.
+            </p>
+          )}
           {!taskId && activeTasks.length > 0 && (
             <div>
               <label
                 htmlFor="tracking-task-select"
                 className="block font-semibold uppercase tracking-wide text-[11px] text-[var(--ss-text-muted)] mb-1"
               >
-                Link Active Field Task (Optional)
+                Link Active Task
               </label>
               <select
                 id="tracking-task-select"
@@ -524,7 +613,6 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
                 onChange={(e) => setSelectedTaskId(e.target.value)}
                 className="w-full rounded-lg border border-[var(--ss-border)] bg-[var(--ss-bg-surface)] px-3 py-2 text-xs text-[var(--ss-text-primary)]"
               >
-                <option value="">General field shift (no task lock)</option>
                 {activeTasks.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.title} ({t.status})
@@ -532,6 +620,11 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
                 ))}
               </select>
             </div>
+          )}
+          {!taskId && !taskListError && activeTasks.length === 0 && (
+            <p className="text-[11px] text-[var(--ss-text-muted)]">
+              Start an assigned task before location tracking can begin.
+            </p>
           )}
 
           <label className="flex items-start gap-2.5 cursor-pointer">
@@ -568,7 +661,10 @@ export function WorkerTrackingBanner({ taskId }: { taskId?: string }) {
             </button>
             <button
               type="button"
-              disabled={!consentChecked || gpsPerm === 'unavailable'}
+              disabled={
+                !consentChecked ||
+                (!taskId && (!selectedTaskId || activeTasks.length === 0))
+              }
               onClick={() => void startTracking()}
               className="rounded-lg bg-[var(--ss-accent)] text-[var(--ss-text-on-accent)] px-3.5 py-1.5 font-bold disabled:opacity-50"
             >

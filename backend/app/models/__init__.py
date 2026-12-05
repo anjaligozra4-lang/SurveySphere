@@ -1,5 +1,6 @@
 from app.models.audit import AuditLog, SystemSetting
 from app.models.auth import PasswordResetToken, RefreshToken, UserSession
+from app.models.email_outbox import EmailOutbox
 from app.models.notification import Notification, NotificationPreference
 from app.models.quality import QualityFlag, ResponseReview
 from app.models.rbac import Permission, Role, RolePermission
