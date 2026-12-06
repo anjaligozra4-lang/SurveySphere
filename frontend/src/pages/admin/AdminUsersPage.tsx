@@ -25,7 +25,13 @@ export default function AdminUsersPage() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    isError: isUsersError,
+    error: usersError,
+    refetch: refetchUsers,
+  } = useQuery({
     queryKey: ['admin-users', search, roleFilter, statusFilter],
     queryFn: () => {
       const params = new URLSearchParams();
@@ -273,6 +279,25 @@ export default function AdminUsersPage() {
               <tr>
                 <td colSpan={5} className="px-4 py-6 text-center opacity-70">
                   Loading users...
+                </td>
+              </tr>
+            ) : isUsersError ? (
+              <tr>
+                <td colSpan={5} className="px-4 py-6 text-center text-rose-500">
+                  <div className="inline-flex items-center gap-3">
+                    <span>
+                      {usersError instanceof ApiError
+                        ? usersError.message
+                        : 'Unable to load users from the server.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void refetchUsers()}
+                      className="rounded-lg bg-[#0B3048] text-[#B9F12F] px-3 py-1 text-xs font-bold"
+                    >
+                      Retry
+                    </button>
+                  </div>
                 </td>
               </tr>
             ) : !data || data.items.length === 0 ? (

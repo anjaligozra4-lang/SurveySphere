@@ -103,6 +103,23 @@ async def create_user(
         metadata={"role": payload.role, "email": normalized_email},
         ip_address=ip_address,
     )
+    from app.services.email_outbox_service import enqueue_email
+
+    await enqueue_email(
+        db,
+        event_key=f"user-created:{user.id}",
+        event_type="user_account_created",
+        recipient_email=normalized_email,
+        recipient_user_id=user.id,
+        subject=f"Welcome to {settings.APP_NAME} — Account Created",
+        body=(
+            f"Hello {user.full_name},\n\n"
+            f"An administrator has created your {settings.APP_NAME} account ({payload.role.replace('_', ' ')}).\n"
+            f"Login Email: {normalized_email}\n\n"
+            f"Sign in at: {settings.FRONTEND_URL.rstrip('/')}/login\n"
+            "If you do not have your password yet, use Forgot Password on the login page to set one."
+        ),
+    )
     await db.commit()
     await db.refresh(user)
     return to_user_summary(user)

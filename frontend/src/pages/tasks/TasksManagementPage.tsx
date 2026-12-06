@@ -88,12 +88,24 @@ export default function TasksManagementPage() {
     },
   });
 
-  const { data: surveys = [] } = useQuery({
+  const {
+    data: surveys = [],
+    isLoading: isSurveysLoading,
+    isError: isSurveysError,
+    error: surveysError,
+    refetch: refetchSurveys,
+  } = useQuery({
     queryKey: ['surveys-published'],
     queryFn: () => apiFetch<SurveySummary[]>('/surveys?status=published'),
   });
 
-  const { data: teams = [] } = useQuery({
+  const {
+    data: teams = [],
+    isLoading: isTeamsLoading,
+    isError: isTeamsError,
+    error: teamsError,
+    refetch: refetchTeams,
+  } = useQuery({
     queryKey: ['teams-options'],
     queryFn: () => apiFetch<TeamOption[]>('/teams'),
   });
@@ -104,7 +116,12 @@ export default function TasksManagementPage() {
     queryFn: () => apiFetch<GeographyCatalogState[]>('/tracking/geography/catalog'),
   });
 
-  const { data: areas = [] } = useQuery({
+  const {
+    data: areas = [],
+    isError: isAreasError,
+    error: areasError,
+    refetch: refetchAreas,
+  } = useQuery({
     queryKey: ['tasks-survey-areas'],
     enabled: showCreate,
     queryFn: () => apiFetch<SurveyAreaOption[]>('/tracking/areas'),
@@ -337,6 +354,40 @@ export default function TasksManagementPage() {
           }}
           className="rounded-2xl bg-[#0B3048] text-[#F2F0E9] p-6 space-y-4"
         >
+          {(isSurveysError || isTeamsError || isAreasError) && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-400/50 bg-rose-500/15 px-4 py-3 text-xs text-rose-100 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>
+                {[
+                  isSurveysError
+                    ? `Published surveys: ${surveysError instanceof ApiError ? surveysError.message : 'failed to load'}`
+                    : null,
+                  isTeamsError
+                    ? `Teams: ${teamsError instanceof ApiError ? teamsError.message : 'failed to load'}`
+                    : null,
+                  isAreasError
+                    ? `Tracking areas: ${areasError instanceof ApiError ? areasError.message : 'failed to load'}`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (isSurveysError) void refetchSurveys();
+                  if (isTeamsError) void refetchTeams();
+                  if (isAreasError) void refetchAreas();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-white/15 px-2.5 py-1 font-semibold hover:bg-white/25"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry
+              </button>
+            </div>
+          )}
           <div className="grid sm:grid-cols-2 gap-4 text-sm">
             <div>
               <label className="block text-xs font-semibold uppercase mb-1">
@@ -387,9 +438,13 @@ export default function TasksManagementPage() {
                 className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-3 py-2"
               >
                 <option value="">
-                  {parentCampaignId
-                    ? 'Select questionnaire in campaign...'
-                    : 'Select published survey / questionnaire...'}
+                  {isSurveysLoading
+                    ? 'Loading published surveys...'
+                    : parentCampaignId
+                      ? 'Select questionnaire in campaign...'
+                      : surveys.length === 0
+                        ? 'No published surveys available'
+                        : 'Select published survey / questionnaire...'}
                 </option>
                 {questionnairesForCampaign.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -413,9 +468,10 @@ export default function TasksManagementPage() {
               <select
                 value={teamId}
                 onChange={(e) => setTeamId(e.target.value)}
-                className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-3 py-2"
+                disabled={isTeamsLoading}
+                className="w-full rounded-lg bg-[#F2F0E9] text-[#0B3048] px-3 py-2 disabled:opacity-60"
               >
-                <option value="">All Scoped Teams</option>
+                <option value="">{isTeamsLoading ? 'Loading teams...' : 'All Scoped Teams'}</option>
                 {teams.map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.name}

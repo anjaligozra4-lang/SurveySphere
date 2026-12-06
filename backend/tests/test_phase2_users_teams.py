@@ -330,3 +330,74 @@ async def test_invite_field_worker_real_email_duplicate_and_activation(
     assert users_store[0].is_active is True
     assert verify_password("WorkerSetPass!2026", users_store[0].password_hash) is True
     assert members_store[0].is_active is True
+
+
+@pytest.mark.asyncio
+async def test_create_user_enqueues_welcome_email_in_outbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admin user creation must enqueue a welcome email to the user's email without exposing password."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import uuid
+    from app.models.rbac import Role
+    from app.models.user import User
+    from app.schemas.users import UserCreateRequest
+    from app.services import email_outbox_service, user_service
+
+    now = datetime.now(timezone.utc)
+    worker_role = Role(id=uuid.uuid4(), name="field_worker")
+    admin = SimpleNamespace(
+        id=uuid.uuid4(),
+        email="admin@surveysphere.local",
+        role=SimpleNamespace(name="admin"),
+    )
+    queued_emails: list[dict] = []
+
+    class FakeCreateUserDB:
+        async def scalar(self, stmt):
+            sql = str(stmt)
+            if "FROM users" in sql:
+                return None
+            if "FROM roles" in sql:
+                return worker_role
+            return None
+
+        def add(self, obj):
+            if isinstance(obj, User):
+                obj.id = uuid.uuid4()
+                obj.role = worker_role
+                obj.created_at = now
+                obj.last_login_at = None
+
+        async def flush(self):
+            return None
+
+        async def commit(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    async def fake_enqueue(_db, **kwargs):
+        queued_emails.append(kwargs)
+
+    monkeypatch.setattr(email_outbox_service, "enqueue_email", fake_enqueue)
+
+    created = await user_service.create_user(
+        FakeCreateUserDB(),  # type: ignore[arg-type]
+        payload=UserCreateRequest(
+            email="anjaligozra4@gmail.com",
+            full_name="Test Field Worker",
+            password="WorkerSecret!2026",
+            role="field_worker",
+            is_active=True,
+        ),
+        actor=admin,  # type: ignore[arg-type]
+        ip_address="127.0.0.1",
+    )
+    assert created.email == "anjaligozra4@gmail.com"
+    assert len(queued_emails) == 1
+    assert queued_emails[0]["event_type"] == "user_account_created"
+    assert queued_emails[0]["recipient_email"] == "anjaligozra4@gmail.com"
+    assert "WorkerSecret!2026" not in queued_emails[0]["body"]

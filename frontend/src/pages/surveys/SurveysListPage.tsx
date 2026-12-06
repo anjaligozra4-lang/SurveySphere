@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Archive, Copy, Edit3, Globe, Plus, Trash2 } from 'lucide-react';
+import { Archive, Copy, Edit3, Globe, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { apiFetch, ApiError } from '@/api/client';
 import { useAuth } from '@/context/AuthContext';
@@ -22,7 +22,13 @@ export default function SurveysListPage() {
   const canDraft = isAdmin || Boolean(user?.can_create_survey_drafts);
   const basePath = isAdmin ? '/admin/surveys' : '/supervisor/surveys';
 
-  const { data: surveys = [], isLoading } = useQuery({
+  const {
+    data: surveys = [],
+    isLoading,
+    isError: isSurveysError,
+    error: surveysError,
+    refetch: refetchSurveys,
+  } = useQuery({
     queryKey: ['surveys', statusFilter],
     queryFn: () => {
       const q = statusFilter ? `?status=${statusFilter}` : '';
@@ -173,9 +179,28 @@ export default function SurveysListPage() {
 
       {isLoading ? (
         <p className="text-sm opacity-70">Loading surveys...</p>
+      ) : isSurveysError ? (
+        <div
+          role="alert"
+          className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-6 flex flex-wrap items-center justify-between gap-3 text-sm"
+        >
+          <span>
+            {surveysError instanceof ApiError
+              ? surveysError.message
+              : 'Unable to load surveys from the server.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => void refetchSurveys()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3048] text-[#B9F12F] px-3 py-1.5 text-xs font-bold"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry
+          </button>
+        </div>
       ) : surveys.length === 0 ? (
         <div className="rounded-2xl border border-[#0B3048]/15 p-8 text-center text-sm opacity-75">
-          No surveys found.
+          {statusFilter ? `No ${statusFilter} surveys found.` : 'No surveys found.'}
         </div>
       ) : (
         <div className="grid md:grid-cols-2 gap-4">

@@ -57,7 +57,13 @@ export default function ResponseReviewPage() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
-  const { data: responses = [], isLoading } = useQuery({
+  const {
+    data: responses = [],
+    isLoading,
+    isError: isResponsesError,
+    error: responsesError,
+    refetch: refetchResponses,
+  } = useQuery({
     queryKey: ['responses-review', statusFilter],
     queryFn: () => {
       const q = statusFilter ? `?status=${statusFilter}` : '';
@@ -140,6 +146,24 @@ export default function ResponseReviewPage() {
         <div className="lg:col-span-5 space-y-3">
           {isLoading ? (
             <p className="text-sm opacity-70">Loading responses...</p>
+          ) : isResponsesError ? (
+            <div
+              role="alert"
+              className="rounded-2xl border border-rose-500/40 bg-rose-500/10 p-5 text-sm space-y-2"
+            >
+              <p>
+                {responsesError instanceof ApiError
+                  ? responsesError.message
+                  : 'Unable to load responses from the server.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => void refetchResponses()}
+                className="rounded-lg bg-[#0B3048] text-[#B9F12F] px-3 py-1.5 text-xs font-bold"
+              >
+                Retry
+              </button>
+            </div>
           ) : filtered.length === 0 ? (
             <div className="rounded-2xl border border-[#0B3048]/15 p-6 text-sm opacity-75">
               No responses match the selected filters.
